@@ -1,0 +1,6 @@
+# TODO: restore both shared-literal modes lost from the current branch.
+! exec garble -literals -literals-shared version
+stderr 'flag provided but not defined: -literals-shared'
+
+! exec garble -literals -literals-shared-short version
+stderr 'flag provided but not defined: -literals-shared-short'
