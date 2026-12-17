@@ -1,6 +1,7 @@
 /garble
 /test
 /bincmp_output/
+/bin/
 /cache_diagnostics/
 debug
 .DS_Store
