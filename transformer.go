@@ -2213,7 +2213,8 @@ func (tf *transformer) transformGoFile(file *ast.File) *ast.File {
 			}
 		}
 		var inits []literals.GlobalInit
-		file, inits = literals.ObfuscateWithGlobalInits(tf.obfRand, file, tf.info, tf.linkerVariableStrings, tf.embeddedValues, tf.staticLiteralInits(), randomName, tf.curPkgCache.PureConstructors)
+		file, inits = literals.ObfuscateWithGlobalInitsAndOptions(tf.obfRand, file, tf.info, tf.linkerVariableStrings, tf.embeddedValues, tf.staticLiteralInits(), randomName,
+			literals.Options{SharedStrings: flagLiteralsShared, SharedShortStrings: flagLiteralsSharedShort}, tf.curPkgCache.PureConstructors)
 		if original != nil {
 			localizeFIPSProxies(file, original)
 		}

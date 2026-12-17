@@ -40,6 +40,13 @@ const (
 // NameProviderFunc defines a function type that generates a string based on a random source and a base name.
 type NameProviderFunc func(rand *mathrand.Rand, baseName string) string
 
+// Options selects optional literal transformations. The zero value preserves
+// Garble's default literal obfuscation.
+type Options struct {
+	SharedStrings      bool
+	SharedShortStrings bool
+}
+
 // EmbeddedValue bypasses the minimum size threshold for resolved //go:embed data.
 type EmbeddedValue struct {
 	Data   []byte
@@ -55,13 +62,24 @@ type GlobalInit struct {
 
 // Obfuscate replaces literals with obfuscated anonymous functions.
 func Obfuscate(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc) *ast.File {
-	file, _ = ObfuscateWithGlobalInits(rand, file, info, linkStrings, embeds, staticInits, nameFunc)
+	return ObfuscateWithOptions(rand, file, info, linkStrings, embeds, staticInits, nameFunc, Options{})
+}
+
+// ObfuscateWithOptions replaces literals using the selected transformations.
+func ObfuscateWithOptions(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc, options Options) *ast.File {
+	file, _ = ObfuscateWithGlobalInitsAndOptions(rand, file, info, linkStrings, embeds, staticInits, nameFunc, options)
 	return file
 }
 
 // staticInits holds variables whose initializer must stay a compile-time
 // constant, such as the compiler's read-only coverage metadata variable.
 func ObfuscateWithGlobalInits(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc, summaries ...map[string]bool) (*ast.File, []GlobalInit) {
+	return ObfuscateWithGlobalInitsAndOptions(rand, file, info, linkStrings, embeds, staticInits, nameFunc, Options{}, summaries...)
+}
+
+// ObfuscateWithGlobalInitsAndOptions replaces literals using the selected
+// transformations and certifies side-effect-free factories for global values.
+func ObfuscateWithGlobalInitsAndOptions(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc, options Options, summaries ...map[string]bool) (*ast.File, []GlobalInit) {
 	var constructors map[string]bool
 	if len(summaries) != 0 {
 		constructors = summaries[0]
@@ -69,6 +87,8 @@ func ObfuscateWithGlobalInits(rand *mathrand.Rand, file *ast.File, info *types.I
 		constructors = ConstructorSummaries([]*ast.File{file}, info, nil)
 	}
 	or := newObfRand(rand, file, nameFunc)
+	or.sharedStrings = options.SharedStrings
+	or.sharedShortStrings = options.SharedShortStrings
 	or.typeParams = newTypeParamSpellings(file, info)
 	var globalInits []GlobalInit
 	// Package initializers, including their function literals, keep a shared
@@ -1037,8 +1057,21 @@ func withPos(node ast.Node, pos token.Pos) ast.Node {
 }
 
 func obfuscateString(or *obfRand, data string) *ast.CallExpr {
-	if call := or.stringCalls[data]; call != nil {
-		return or.proxyDispatcher.cloneStringCall(call).(*ast.CallExpr)
+	// The short-string option keeps a fresh encoded input at every call site,
+	// including repeated values in the same original function.
+	independent := or.sharedStrings && or.sharedShortStrings
+	if !independent {
+		if call := or.stringCalls[data]; call != nil {
+			return or.proxyDispatcher.cloneStringCall(call).(*ast.CallExpr)
+		}
+	}
+	if or.sharedStrings && (len(data) >= 32 || or.sharedShortStrings && len(data) >= MinSize) {
+		call := or.sharedBlobStringCall(data)
+		if or.stringCalls != nil && !independent {
+			or.stringCalls[data] = call
+			return or.proxyDispatcher.cloneStringCall(call).(*ast.CallExpr)
+		}
+		return call
 	}
 	if or.testObfuscator == nil && len(data) >= MinSize && len(data) <= maxSizeShared {
 		return or.obfuscateSharedString(data)
@@ -1069,7 +1102,7 @@ func obfuscateString(or *obfRand, data string) *ast.CallExpr {
 	args = append(args, hiddenCastFunc)
 	block.List = append(block.List, ah.ReturnStmt(ah.CallExpr(ast.NewIdent(castParamName), names.ident("data"), ah.IntLit(splitIdx), ah.IntLit(splitIdx+len(plainData)))))
 	call := or.liftCall(params, ast.NewIdent("string"), block, args)
-	if or.stringCalls != nil {
+	if or.stringCalls != nil && !independent {
 		or.stringCalls[data] = call
 		return or.proxyDispatcher.cloneStringCall(call).(*ast.CallExpr)
 	}

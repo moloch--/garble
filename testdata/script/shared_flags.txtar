@@ -1,6 +1,28 @@
-# TODO: restore both shared-literal modes lost from the current branch.
-! exec garble -literals -literals-shared version
-stderr 'flag provided but not defined: -literals-shared'
+# Both modes are accepted and require their parent options.
+exec garble -literals -literals-shared version
+stdout 'mvdan.cc/garble'
+exec garble -literals -literals-shared -literals-shared-short version
+stdout 'mvdan.cc/garble'
 
+! exec garble -literals-shared version
+stderr '^-literals-shared requires -literals$'
+! exec garble -literals-shared-short version
+stderr '^-literals-shared-short requires -literals-shared$'
 ! exec garble -literals -literals-shared-short version
-stderr 'flag provided but not defined: -literals-shared-short'
+stderr '^-literals-shared-short requires -literals-shared$'
+! exec garble -literals-shared -literals-shared-short version
+stderr '^-literals-shared requires -literals$'
+
+! exec garble build -literals-shared
+stderr 'must precede command, like: garble -literals-shared build'
+! exec garble build -literals-shared-short=true
+stderr 'must precede command, like: garble -literals-shared-short=true build'
+
+-- go.mod --
+module test
+
+go 1.27
+-- main.go --
+package main
+
+func main() {}
