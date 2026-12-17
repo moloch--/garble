@@ -11,6 +11,7 @@ import (
 	"go/types"
 	mathrand "math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -66,7 +67,7 @@ func Test_generateTrashBlock(t *testing.T) {
 	beforeSsaPkg := buildPkg(file)
 
 	imports := make(map[string]string)
-	gen := newTrashGenerator(beforeSsaPkg.Prog, func(pkg *types.Package) *ast.Ident {
+	gen := newTrashGenerator(beforeSsaPkg, func(pkg *types.Package) *ast.Ident {
 		if pkg == nil || pkg.Path() == beforeSsaPkg.Pkg.Path() {
 			return nil
 		}
@@ -127,20 +128,108 @@ func main() {
 	_ = compute(10)
 }
 `
-	run := func() string {
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
-		qt.Assert(t, qt.IsNil(err))
-		ssaPkg, _, err := ssautil.BuildPackage(&types.Config{Importer: importer.Default()}, fset, types.NewPackage("test/main", ""), []*ast.File{file}, 0)
-		qt.Assert(t, qt.IsNil(err))
-		_, newFile, _, err := Obfuscate(fset, ssaPkg, []*ast.File{file}, mathrand.New(mathrand.NewSource(seed)))
-		qt.Assert(t, qt.IsNil(err))
-		var buf bytes.Buffer
-		qt.Assert(t, qt.IsNil(printer.Fprint(&buf, fset, newFile)))
-		return buf.String()
-	}
-
-	first := run()
-	second := run()
+	_, _, first := obfuscateSource(t, src, seed)
+	_, _, second := obfuscateSource(t, src, seed)
 	qt.Assert(t, qt.Equals(second, first))
+}
+
+// TestObfuscateWithoutCallablePackages ensures that trash block generation
+// skips calls instead of drawing from an empty candidate list when no
+// dependency offers a package-level function it could call. A program whose
+// imports only declare types and methods has no such function, and building it
+// with trash_blocks used to panic inside math/rand.
+func TestObfuscateWithoutCallablePackages(t *testing.T) {
+	const src = `package main
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=8
+func compute(n int) int {
+	if n > 0 {
+		return n * 2
+	}
+	return -n
+}
+
+func main() {
+	println(compute(10))
+}
+`
+	_, _, printed := obfuscateSource(t, src, 1)
+	// The generated source must still be valid Go even though no trash calls
+	// could be added.
+	_, err := parser.ParseFile(token.NewFileSet(), "garbled.go", printed, 0)
+	qt.Assert(t, qt.IsNil(err))
+}
+
+// TestInsertedBlocksPreds ensures that passes inserting blocks on an edge keep
+// BasicBlock.Preds consistent with Succs. ssa2ast places phi assignments at the
+// end of each predecessor listed in Preds, so a stale predecessor makes a later
+// applySplitting move the phi assignment before the computation of its value,
+// silently changing the behavior of the obfuscated function.
+func TestInsertedBlocksPreds(t *testing.T) {
+	const src = `package main
+
+func sum(xs []int) int {
+	s := 0
+	for _, x := range xs {
+		if x > 3 {
+			s += x
+		} else {
+			s--
+		}
+	}
+	return s
+}
+
+func main() {}
+`
+	tests := []struct {
+		name   string
+		insert func(*ssa.Function, *mathrand.Rand)
+	}{
+		{"trash_blocks", func(f *ssa.Function, r *mathrand.Rand) { addTrashBlockMarkers(f, 16, r) }},
+		{"junk_jumps", func(f *ssa.Function, r *mathrand.Rand) { addJunkBlocks(f, 16, r) }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "main.go", src, 0)
+			qt.Assert(t, qt.IsNil(err))
+			ssaPkg, _, err := ssautil.BuildPackage(&types.Config{Importer: importer.Default()}, fset, types.NewPackage("test/main", ""), []*ast.File{file}, 0)
+			qt.Assert(t, qt.IsNil(err))
+
+			ssaFunc := ssaPkg.Func("sum")
+			obfRand := mathrand.New(mathrand.NewSource(1))
+			test.insert(ssaFunc, obfRand)
+			for range 16 {
+				applySplitting(ssaFunc, obfRand)
+			}
+
+			// Collect predecessors which do not actually jump to the block listing them.
+			var stale []string
+			for _, block := range ssaFunc.Blocks {
+				for _, pred := range block.Preds {
+					if !slices.Contains(pred.Succs, block) {
+						stale = append(stale, fmt.Sprintf("%s <- %s", block.Comment, pred.Comment))
+					}
+				}
+			}
+			qt.Assert(t, qt.HasLen(stale, 0))
+		})
+	}
+}
+
+// obfuscateSource parses src, builds its SSA package and returns the
+// control-flow-obfuscated file together with its printed source for seed.
+func obfuscateSource(t *testing.T, src string, seed int64) (*token.FileSet, *ast.File, string) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	qt.Assert(t, qt.IsNil(err))
+	ssaPkg, _, err := ssautil.BuildPackage(&types.Config{Importer: importer.Default()}, fset, types.NewPackage("test/main", ""), []*ast.File{file}, 0)
+	qt.Assert(t, qt.IsNil(err))
+	_, newFile, _, err := Obfuscate(fset, ssaPkg, []*ast.File{file}, mathrand.New(mathrand.NewSource(seed)))
+	qt.Assert(t, qt.IsNil(err))
+	var buf bytes.Buffer
+	qt.Assert(t, qt.IsNil(printer.Fprint(&buf, fset, newFile)))
+	return fset, newFile, buf.String()
 }

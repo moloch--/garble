@@ -11,9 +11,6 @@ import (
 	"go/token"
 	"go/types"
 	"math/rand"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -94,21 +91,14 @@ func TestSharedStringAdapterBehavior(t *testing.T) {
   }
  }
  `
-	for _, obf := range append(append([]obfuscator{}, Obfuscators...), blob{}) {
+	// A nil override exercises owner-selected sharing as well as the forced
+	// per-literal families, using the same generated-program assertions.
+	for _, obf := range append(append([]obfuscator{nil}, Obfuscators...), blob{}) {
 		t.Run(fmt.Sprintf("%T", obf), func(t *testing.T) {
-			fset := token.NewFileSet()
-			file, err := parser.ParseFile(fset, "adapter.go", source, parser.SkipObjectResolution)
-			if err != nil {
-				t.Fatal(err)
-			}
 			info := &types.Info{Types: make(map[ast.Expr]types.TypeAndValue), Defs: make(map[*ast.Ident]types.Object), Uses: make(map[*ast.Ident]types.Object)}
-			if _, err := new(types.Config).Check("main", fset, []*ast.File{file}, info); err != nil {
-				t.Fatal(err)
-			}
-			previous := testPkgToObfuscatorMap
-			testPkgToObfuscatorMap = map[string]obfuscator{"main": obf}
-			defer func() { testPkgToObfuscatorMap = previous }()
-			Obfuscate(rand.New(rand.NewSource(7)), file, info, nil, nil, func(r *rand.Rand, base string) string { return fmt.Sprintf("%s%d", base, r.Uint64()) })
+			file, fset := CheckSource(t, "main", "adapter.go", source, parser.SkipObjectResolution, info)
+			useObfuscator(t, file.Name.Name, obf)
+			Obfuscate(rand.New(rand.NewSource(7)), file, info, nil, nil, nil, func(r *rand.Rand, base string) string { return fmt.Sprintf("%s%d", base, r.Uint64()) })
 			if _, err := new(types.Config).Check("main", fset, []*ast.File{file}, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -116,18 +106,8 @@ func TestSharedStringAdapterBehavior(t *testing.T) {
 			if err := printer.Fprint(&text, fset, file); err != nil {
 				t.Fatal(err)
 			}
-			dir := t.TempDir()
-			src, bin := filepath.Join(dir, "main.go"), filepath.Join(dir, "main.exe")
-			if err := os.WriteFile(src, []byte(text.String()), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
-				t.Fatalf("build: %v\n%s", err, out)
-			}
 			want := strings.Repeat("first literal second longer literal named literal mutable bytes literal 日本語のliteral global literal secret\n", 3)
-			if out, err := exec.Command(bin).CombinedOutput(); err != nil || string(out) != want {
-				t.Fatalf("run: %v\n%s", err, out)
-			}
+			buildAndRunProbe(t, []byte(text.String()), want)
 		})
 	}
 }

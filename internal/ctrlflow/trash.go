@@ -126,13 +126,6 @@ func isInternal(path string) bool {
 	return strings.HasSuffix(path, "/internal") || strings.HasPrefix(path, "internal/") || strings.Contains(path, "/internal/")
 }
 
-func under(t types.Type) types.Type {
-	if t == t.Underlying() {
-		return t
-	}
-	return under(t.Underlying())
-}
-
 func deref(typ types.Type) types.Type {
 	if ptr, ok := typ.(*types.Pointer); ok {
 		typ = ptr.Elem()
@@ -142,20 +135,23 @@ func deref(typ types.Type) types.Type {
 
 // canConvert checks if one type can be converted to another type
 func canConvert(from, to types.Type) bool {
-	i, isInterface := under(to).(*types.Interface)
+	i, isInterface := to.Underlying().(*types.Interface)
 	if !isInterface {
 		return types.ConvertibleTo(from, to)
 	}
-	if ptr, ok := from.(*types.Pointer); ok {
-		from = ptr.Elem()
-	}
-	return types.Implements(from, i)
+	return types.Implements(deref(from), i)
 }
 
 // isSupportedType checks that it is possible to generate a compatible value using valueGenerators
-func isSupportedType(v types.Type) bool {
-	for t := range valueGenerators {
-		if canConvert(t, v) {
+// and that the generated file can write the type itself. A compatible value that needs a
+// conversion cannot be passed to a parameter whose type Convert substitutes, since the substitute
+// is an emulated interface that the argument position does not accept.
+func (t *trashGenerator) isSupportedType(v types.Type) bool {
+	if !t.typeConverter.Writable(t.pkg, v) {
+		return false
+	}
+	for typ := range valueGenerators {
+		if canConvert(typ, v) {
 			return true
 		}
 	}
@@ -173,13 +169,13 @@ func isGenericType(p types.Type) bool {
 }
 
 // isSupportedSig checks that the function is not generic and all parameters can be generated using valueGenerators
-func isSupportedSig(m *types.Func) bool {
+func (t *trashGenerator) isSupportedSig(m *types.Func) bool {
 	sig := m.Signature()
 	if isGenericType(sig) {
 		return false
 	}
 	for i := range sig.Params().Len() {
-		if !isSupportedType(sig.Params().At(i).Type()) {
+		if !t.isSupportedType(sig.Params().At(i).Type()) {
 			return false
 		}
 	}
@@ -188,6 +184,7 @@ func isSupportedSig(m *types.Func) bool {
 
 type trashGenerator struct {
 	importNameResolver ssa2ast.ImportNameResolver
+	pkg                *types.Package
 	rand               *mathrand.Rand
 	typeConverter      *ssa2ast.TypeConverter
 	globals            []*types.Var
@@ -195,14 +192,15 @@ type trashGenerator struct {
 	methodCache        map[types.Type][]*types.Func
 }
 
-func newTrashGenerator(ssaProg *ssa.Program, importNameResolver ssa2ast.ImportNameResolver, rand *mathrand.Rand) *trashGenerator {
+func newTrashGenerator(ssaPkg *ssa.Package, importNameResolver ssa2ast.ImportNameResolver, rand *mathrand.Rand) *trashGenerator {
 	t := &trashGenerator{
 		importNameResolver: importNameResolver,
+		pkg:                ssaPkg.Pkg,
 		rand:               rand,
 		typeConverter:      ssa2ast.NewTypeConverted(importNameResolver),
 		methodCache:        make(map[types.Type][]*types.Func),
 	}
-	t.initialize(ssaProg)
+	t.initialize(ssaPkg.Prog)
 	return t
 }
 
@@ -252,7 +250,7 @@ func (t *trashGenerator) initialize(ssaProg *ssa.Program) {
 					t.globals = append(t.globals, m.Object().(*types.Var))
 				}
 			case *ssa.Function:
-				if m.Signature.Recv() != nil || !isSupportedSig(m.Object().(*types.Func)) {
+				if m.Signature.Recv() != nil || !t.isSupportedSig(m.Object().(*types.Func)) {
 					continue
 				}
 
@@ -345,7 +343,7 @@ func (t *trashGenerator) generateRandomConst(p types.Type, rand *mathrand.Rand) 
 
 	generatorType := candidates[rand.Intn(len(candidates))]
 	generator := valueGenerators[generatorType]
-	return t.convertExpr(generatorType, p, generator(rand, under(p)))
+	return t.convertExpr(generatorType, p, generator(rand, p.Underlying()))
 }
 
 // generateRandomValue returns a random local or global variable or a constant value with regard to probabilities
@@ -380,7 +378,7 @@ func (t *trashGenerator) cacheMethods(vars map[string]*definedVar) {
 		switch typ := typ.(type) {
 		case methodSet:
 			for i := range typ.NumMethods() {
-				if m := typ.Method(i); token.IsExported(m.Name()) && isSupportedSig(m) {
+				if m := typ.Method(i); token.IsExported(m.Name()) && t.isSupportedSig(m) {
 					methods = append(methods, m)
 					if len(methods) > limitFunctionCount {
 						break
@@ -452,6 +450,12 @@ func (t *trashGenerator) generateCall(vars map[string]*definedVar) ast.Stmt {
 	}
 
 	if targetFunc == nil {
+		if len(t.pkgFunctions) == 0 {
+			// No dependency offers a package-level function with generatable
+			// parameters, so there is nothing to call. Skip this statement
+			// rather than drawing from an empty candidate list.
+			return nil
+		}
 		targetPkg := t.pkgFunctions[t.rand.Intn(len(t.pkgFunctions))]
 		targetFunc = targetPkg[t.rand.Intn(len(targetPkg))]
 	}
@@ -521,7 +525,7 @@ func (t *trashGenerator) generateCall(vars map[string]*definedVar) ast.Stmt {
 func (t *trashGenerator) generateAssign(vars map[string]*definedVar) ast.Stmt {
 	var varNames []string
 	for name, d := range vars {
-		if d.HasRefs() && isSupportedType(d.Type) {
+		if d.HasRefs() && t.isSupportedType(d.Type) {
 			varNames = append(varNames, name)
 		}
 	}
@@ -570,6 +574,9 @@ func (t *trashGenerator) Generate(statementCount int, externalVars map[string]ty
 			stmt = t.generateAssign(vars)
 		} else {
 			stmt = t.generateCall(vars)
+			if stmt == nil {
+				continue
+			}
 		}
 		stmts = append(stmts, stmt)
 	}

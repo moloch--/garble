@@ -1,0 +1,168 @@
+# Intrinsic and toolchain-sensitive declarations are renamed while their
+# compiler, assembler, and runtime contracts keep their original semantics.
+[short] skip 'runtime obfuscation is an integration test'
+exec garble -debugdir=debug build '-gcflags=test/intrinsic=-S -d=ssa/intrinsics/debug=1' -o=main$exe .
+# Taking a function's address must not leak its compiler name into object data.
+stderr '\.\w+·f\(SB\)'
+! stderr '\.(Len64|Div32)·f'
+grep -count=3 '^func (Len64|ReverseBytes64|Div32)\(' $WORK/debug/garbled/math/bits/bits.go
+grep '^func LEUint64\(' $WORK/debug/garbled/internal/byteorder/byteorder.go
+grep -count=2 '^func (Add64|MulUintptr)\(' $WORK/debug/garbled/internal/runtime/math/math.go
+[amd64] stderr 'intrinsic substitution for Len64 '
+[arm64] stderr 'intrinsic substitution for Len64 '
+[amd64] stderr 'intrinsic substitution for ReverseBytes64 '
+[arm64] stderr 'intrinsic substitution for ReverseBytes64 '
+exec ./main$exe
+stdout '^intrinsic-ok$'
+! binsubstr main$exe 'Len64' 'ReverseBytes64' 'Div32' 'LEUint64' 'MulUintptr'
+! binsubstr main$exe 'runtime.goexit' 'runtime.gopanic' 'reflect.makeFuncStub' 'reflect.methodValueCall'
+grep -count=2 '^func (getg|publicationBarrier)\(' $WORK/debug/source/runtime/stubs.go
+! grep '^func (getg|publicationBarrier)\(' $WORK/debug/garbled/runtime/stubs.go
+grep '^func KeepAlive\(' $WORK/debug/source/runtime/mfinal.go
+! grep '^func KeepAlive\(' $WORK/debug/garbled/runtime/mfinal.go
+grep '^func goexit\(' $WORK/debug/source/runtime/stubs.go
+! grep '^func goexit\(' $WORK/debug/garbled/runtime/stubs.go
+grep -count=2 '^func (NoEscape|EscapeNonString)(\[|\()' $WORK/debug/source/internal/abi/escape.go
+! grep '^func (NoEscape|EscapeNonString)(\[|\()' $WORK/debug/garbled/internal/abi/escape.go
+grep -count=2 '^func FuncPCABI(0|Internal)\(' $WORK/debug/source/internal/abi/funcpc.go
+! grep '^func FuncPCABI(0|Internal)\(' $WORK/debug/garbled/internal/abi/funcpc.go
+grep '^type align64 ' $WORK/debug/source/sync/atomic/type.go
+! grep '^type align64 ' $WORK/debug/garbled/sync/atomic/type.go
+grep -count=3 '^type (Method|rtype|interfaceType) ' $WORK/debug/source/reflect/type.go
+! grep '^type (Method|rtype|interfaceType) ' $WORK/debug/garbled/reflect/type.go
+grep -count=3 '(^type Value |^func (callMethod|callReflect)\()' $WORK/debug/source/reflect/value.go
+! grep '(^type Value |^func (callMethod|callReflect)\()' $WORK/debug/garbled/reflect/value.go
+grep -count=2 '^func (makeFuncStub|methodValueCall)\(' $WORK/debug/source/reflect/makefunc.go
+! grep '^func (makeFuncStub|methodValueCall)\(' $WORK/debug/garbled/reflect/makefunc.go
+grep '^type FS ' $WORK/debug/source/embed/embed.go
+! grep '^type FS ' $WORK/debug/garbled/embed/embed.go
+grep '^type HostLayout ' $WORK/debug/source/structs/hostlayout.go
+! grep '^type HostLayout ' $WORK/debug/garbled/structs/hostlayout.go
+# SIMD intrinsics are registered per receiver type and method, and the tag types
+# reach the compiler's SIMD layout gate by name, so an obfuscated simd/archsimd
+# has to translate the package path, both halves of the intrinsic name and the
+# tag types. Without that the intrinsics stay real calls to declarations without
+# bodies, and the compiler aborts while laying out the vector wrappers.
+env GOEXPERIMENT=simd
+exec garble build -o=simdmain$exe ./simdprog
+exec ./simdmain$exe
+stdout '^simdok 311 16$'
+-- go.mod --
+module test/intrinsic
+
+go 1.27
+-- main.go --
+package main
+
+import (
+	"embed"
+	"fmt"
+	"hash/maphash"
+	"math/bits"
+	"reflect"
+	"runtime"
+	"structs"
+	"sync/atomic"
+	"unique"
+)
+
+//go:embed go.mod
+var files embed.FS
+
+type hostValue struct {
+	_     structs.HostLayout
+	value int
+}
+
+var bitLength = bits.Len64
+var divide = bits.Div32
+
+//go:noinline
+func directBitLength(x uint64) int { return bits.Len64(x) }
+
+//go:noinline
+func directReverseBytes(x uint64) uint64 { return bits.ReverseBytes64(x) }
+
+func main() {
+	if data, err := files.ReadFile("go.mod"); err != nil || len(data) == 0 {
+		panic("embedded file lost")
+	}
+	if directBitLength(1<<55) != 56 || bitLength(1<<55) != 56 {
+		panic("wrong intrinsic result")
+	}
+	if directReverseBytes(0x102) != 0x0201000000000000 {
+		panic("wrong intrinsic byte reversal")
+	}
+	if q, r := divide(0, 23, 7); q != 3 || r != 2 {
+		panic("wrong non-intrinsic division")
+	}
+	if f := runtime.FuncForPC(reflect.ValueOf(bitLength).Pointer()); f == nil || f.Name() == "" {
+		panic("missing function-value symbol")
+	}
+	var counter atomic.Int64
+	if counter.Add(7) != 7 {
+		panic("wrong atomic result")
+	}
+	seed := maphash.MakeSeed()
+	value := hostValue{value: 42}
+	checkHash(64, seed, &value.value, maphash.Comparable(seed, &value.value))
+	if unique.Make("canonical") != unique.Make("canonical") {
+		panic("wrong generic escape helper result")
+	}
+	fn := reflect.MakeFunc(reflect.TypeFor[func(int) int](), func(args []reflect.Value) []reflect.Value {
+		runtime.GC()
+		return []reflect.Value{reflect.ValueOf(args[0].Int() + 1).Convert(reflect.TypeFor[int]())}
+	}).Interface().(func(int) int)
+	if fn(9) != 10 {
+		panic("wrong reflected function result")
+	}
+	method := reflect.ValueOf(stepper{}).MethodByName("Step").Interface().(func(int) int)
+	if method(11) != 12 {
+		panic("wrong reflected method result")
+	}
+	runtime.KeepAlive(fn)
+	fmt.Println("intrinsic-ok")
+}
+
+type stepper struct{}
+
+func (stepper) Step(value int) int {
+	runtime.GC()
+	return value + 1
+}
+
+//go:noinline
+func checkHash(depth int, seed maphash.Seed, pointer *int, expected uint64) {
+	var stack [1024]byte
+	stack[depth] = byte(depth)
+	if maphash.Comparable(seed, pointer) != expected {
+		panic("pointer hash changed after stack growth")
+	}
+	if depth > 0 {
+		checkHash(depth-1, seed, pointer, expected)
+	}
+	runtime.KeepAlive(&stack)
+}
+-- simdprog/main.go --
+package main
+
+import (
+	"fmt"
+	"simd/archsimd"
+	"unsafe"
+)
+
+// A program whose behaviour and layout depend on the archsimd intrinsics: the
+// loads, element access and arithmetic exist only as compiler intrinsics, and
+// the vector type takes its size from the SIMD tag types. The operations are
+// the ones every SIMD architecture declares, so the step runs on amd64 and
+// arm64 alike.
+func main() {
+	a := archsimd.LoadUint8x16([]uint8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	b := a.SetElem(0, 40).Add(a)
+	sum := uint64(0)
+	for i := uint8(0); i < 16; i++ {
+		sum += uint64(b.GetElem(i))
+	}
+	fmt.Println("simdok", sum, unsafe.Sizeof(a))
+}

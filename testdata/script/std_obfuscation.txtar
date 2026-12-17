@@ -1,7 +1,15 @@
 # Link a binary importing std packages, including vendored copies.
-exec garble build -o=main$exe ./std_importer
+# This seed renames runtime.GC to runtime.NowI8m, which contains time.Now.
+exec garble -seed=FX4AAAAAAAA build -o=main$exe ./std_importer
 ! stderr . # no warnings
-! binsubstr main$exe 'http.ListenAndServe' 'debug.WriteHeapDump' 'time.Now' 'syscall.Listen'
+grep '\x00runtime\.NowI8m\x00' main$exe
+# Function names are NUL-delimited; do not match part of a runtime hash.
+! grep '\x00(net/http\.ListenAndServe|runtime/debug\.WriteHeapDump|time\.Now|syscall\.Listen)\x00' main$exe
+# net/http's relevantCaller filters stack frames by its own package path, which
+# is hashed here. The warning must still name the handler's own line.
+exec ./main$exe
+stdout '^caller superfluous: 46$'
+stdout '^caller hijacked: 57$'
 
 [short] stop # rebuilding std is slow
 
@@ -23,7 +31,14 @@ cmp stdout std_importer.stdout
 
 # The same low-level std packages appear in plain sight in regular builds.
 go build -o=main_regular$exe ./std_importer
-binsubstr main_regular$exe 'http.ListenAndServe' 'debug.WriteHeapDump' 'time.Now' 'syscall.Listen'
+grep '\x00net/http\.ListenAndServe\x00' main_regular$exe
+grep '\x00runtime/debug\.WriteHeapDump\x00' main_regular$exe
+grep '\x00time\.Now\x00' main_regular$exe
+grep '\x00syscall\.Listen\x00' main_regular$exe
+# The same warnings name the handler's own line in a plain build as well.
+exec ./main_regular$exe
+stdout '^caller superfluous: 46$'
+stdout '^caller hijacked: 57$'
 
 # Also check that a full rebuild is reproducible, via a new GOCACHE.
 # This is slow, but necessary to uncover bugs hidden by the build cache.
@@ -44,12 +59,17 @@ go 1.23
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -60,15 +80,67 @@ func main() {
 	fmt.Printf("runtime.GOROOT: %q\n", runtime.GOROOT())
 	fmt.Printf("runtime.Version: %q\n", runtime.Version())
 
+	// net/http reports misuse of a ResponseWriter through relevantCaller, which
+	// filters stack frames by its own package path. That path is hashed in an
+	// obfuscated build, and the warning must still name the handler's own line.
+	fmt.Printf("caller superfluous: %s\n", callerLine(writeTwice))
+	fmt.Printf("caller hijacked: %s\n", callerLine(writeHijacked))
+
 	// We just want to ensure these build and link OK, but we don't need to run them.
 	if len(os.Args) > 5 {
 		http.ListenAndServe("", nil)
 		debug.WriteHeapDump(1)
+		runtime.GC()
 		time.Now()
 		syscall.Listen(0, 1)
 		testing.MainStart(nil, nil, nil, nil, nil)
 		pprof.StartCPUProfile(nil)
 	}
+}
+
+// writeTwice triggers the superfluous response.WriteHeader warning.
+func writeTwice(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(200)
+	w.WriteHeader(201)
+}
+
+// writeHijacked triggers the response.Write on hijacked connection warning.
+func writeHijacked(w http.ResponseWriter, r *http.Request) {
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	w.Write([]byte("late"))
+}
+
+// callerLine serves one request with h and returns the line the warning
+// attributes to the handler. An obfuscated build hashes the function and the
+// file name, so the handler's own line is the stable part of the message.
+func callerLine(h http.HandlerFunc) string {
+	var logBuf bytes.Buffer
+	done := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		h(w, r)
+	}))
+	srv.Config.ErrorLog = log.New(&logBuf, "", 0)
+	srv.Start()
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		panic(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	// A hijacked connection can send the response before the warning.
+	<-done
+	msg := logBuf.String()
+	if i := strings.LastIndex(msg, ":"); i >= 0 {
+		return strings.TrimRight(msg[i+1:], ")\n")
+	}
+	return msg
 }
 -- debug_importer/main.go --
 package main
@@ -83,3 +155,5 @@ func main() {
 -- std_importer.stdout --
 runtime.GOROOT: ""
 runtime.Version: "unknown"
+caller superfluous: 46
+caller hijacked: 57

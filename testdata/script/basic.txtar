@@ -32,12 +32,14 @@ exec ./app_binary$exe
 stderr 'unique sentinel from imported package for obfuscation'
 stderr 'unique sentinel from main package for obfuscation'
 
-# An overlay backing file need not have a .go extension.
-cp dep/dep.go dep/dep.txt
+# An overlay backing file need not have a .go extension, and its replacement of
+# dep/dep.go names a symbol in main: that directive only exists in what the
+# build compiles, so the scan which pins main's names has to read the
+# replacement rather than the file on disk.
 exec garble build -overlay overlay.json -o=overlay_binary$exe ./importer
 exec ./overlay_binary$exe
 stderr 'overlaid sentinel from main package for obfuscation'
-stderr 'unique sentinel from imported package for obfuscation'
+stderr 'unique sentinel from imported package for obfuscation and an overlay linkname'
 ! binsubstr overlay_binary$exe 'dep.Message'
 
 # Explicit * and an empty value behave like an unset GOGARBLE.
@@ -54,7 +56,7 @@ env GOGARBLE=test/mainfoo/dep
 stderr 'GOGARBLE=.*is no longer supported; all packages including the runtime are obfuscated now'
 env GOGARBLE=*
 
-# Instrumented builds preserve the compiler's coverage variables and hook.
+# Instrumented builds rename the coverage variables without breaking the hook.
 exec garble build -cover -o=covered$exe garble_main.go
 mkdir coverdir
 env GOCOVERDIR=$WORK/coverdir
@@ -62,7 +64,34 @@ exec ./covered$exe
 cmp stderr main.stderr
 exec go tool covdata percent -i=$WORK/coverdir
 stdout 'coverage: 100.0% of statements'
+! binsubstr covered$exe 'goCover_'
 env GOCOVERDIR=
+
+# The compiler marks its coverage metadata variable read-only and passes it to
+# the runtime by address, so literal obfuscation must leave that initializer
+# static. A decoded one would be stored into the read-only symbol at startup.
+exec garble -literals build -cover -o=covered_literals$exe garble_main.go
+mkdir coverdir_literals
+env GOCOVERDIR=$WORK/coverdir_literals
+exec ./covered_literals$exe
+cmp stderr main.stderr
+exec go tool covdata percent -i=$WORK/coverdir_literals
+stdout 'coverage: 100.0% of statements'
+env GOCOVERDIR=
+
+# Test binaries keep their coverage instrumentation, and listing the
+# synthesized test main package must not fail.
+exec garble test -cover -v -run TestGlobalVar -count=1 .
+stdout 'test-cover-ok'
+stdout 'coverage: .* of statements'
+
+# A covered test build instruments the package under test as a copy named
+# "<pkg> [<pkg>.test]". The listing only carries that variant when in-package
+# test files are merged into it, so a package with external tests only has to
+# be resolved to the package itself.
+exec garble test -cover -count=1 ./coverext
+stdout 'ok\s+test/mainfoo/coverext'
+stdout 'coverage: 50.0% of statements'
 
 # A leading -C changes directory before module discovery and relative outputs.
 cd ..
@@ -142,12 +171,29 @@ func main() {
 package dep
 
 func Message() string { return "unique sentinel from imported package for obfuscation" }
+-- dep/dep_overlay.txt --
+package dep
+
+import _ "unsafe"
+
+// The overlay's replacement of dep/dep.go names a symbol in main, which cannot
+// be imported, so the target has to stay plaintext in both packages.
+//
+//go:linkname overlayMessage main.overlayMessage
+func overlayMessage() string
+
+func Message() string {
+	return "unique sentinel from imported package for obfuscation" + overlayMessage()
+}
 -- overlay.json --
-{"Replace":{"importer/main.go":"importer/main.txt","dep/dep.go":"dep/dep.txt"}}
+{"Replace":{"importer/main.go":"importer/main.txt","dep/dep.go":"dep/dep_overlay.txt"}}
 -- importer/main.txt --
 package main
 
 import "test/mainfoo/dep"
+
+// overlayMessage is named only by the overlay's replacement of dep/dep.go.
+func overlayMessage() string { return " and an overlay linkname" }
 
 func main() {
 	println(dep.Message())
@@ -156,3 +202,35 @@ func main() {
 -- main.stderr --
 global value
 global func body
+-- main_test.go --
+package main
+
+import "testing"
+
+func TestGlobalVar(t *testing.T) {
+	if globalVar != "global value" {
+		t.Fatal("unexpected global value")
+	}
+	globalFunc()
+	t.Log("test-cover-ok")
+}
+-- coverext/coverext.go --
+package coverext
+
+func Covered(n int) int { return n + 1 }
+
+func Uncovered() int { return 0 }
+-- coverext/coverext_test.go --
+package coverext_test
+
+import (
+	"testing"
+
+	"test/mainfoo/coverext"
+)
+
+func TestCovered(t *testing.T) {
+	if got := coverext.Covered(1); got != 2 {
+		t.Fatalf("Covered(1) = %d", got)
+	}
+}

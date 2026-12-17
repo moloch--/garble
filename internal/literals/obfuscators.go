@@ -200,14 +200,6 @@ func (key *externalKey) ToExpr(b int) ast.Expr {
 	return x
 }
 
-// makeDataStmt returns "data := make([]byte, 0, size)" for decoders which build
-// up their result via append. The capacity is exact, so that the decoded slice
-// has the same cap as the literal it replaces.
-func makeDataStmt(names *generatedNames, size int) *ast.AssignStmt {
-	return ah.AssignDefineStmt(names.ident("data"),
-		ah.CallExprByName("make", ah.ByteSliceType(), ah.IntLit(0), ah.IntLit(size)))
-}
-
 // dataToByteSliceWithExtKeys scramble and turn a byte slice into an AST expression like:
 //
 //	func() []byte {
@@ -216,6 +208,9 @@ func makeDataStmt(names *generatedNames, size int) *ast.AssignStmt {
 //		return data
 //	}()
 func dataToByteSliceWithExtKeys(rand *mathrand.Rand, names *generatedNames, data []byte, extKeys []*externalKey) ast.Expr {
+	if names.inputs != nil {
+		return ah.CallExpr(ah.ByteSliceType(), names.input(ah.StringLit(string(data)), ast.NewIdent("string")))
+	}
 	extKeyOpCount := minByteSliceExtKeyOps + rand.Intn(maxByteSliceExtKeyOps-minByteSliceExtKeyOps)
 
 	var stmts []ast.Stmt
@@ -270,6 +265,7 @@ type obfRand struct {
 	liftedFuncs     []ast.Decl
 	proxyDispatcher *proxyDispatcher
 	stringCalls     map[string]*ast.CallExpr
+	typeParams      *typeParamSpellings
 }
 
 func newObfRand(rand *mathrand.Rand, file *ast.File, nameFunc NameProviderFunc) *obfRand {

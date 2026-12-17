@@ -1,19 +1,120 @@
 # build the test binary
+env GARBLE_CACHE=${WORK}/garble-cache
 exec garble test -c
 ! stdout 'PASS'
-binsubstr bar.test$exe 'TestFoo' 'TestSeparateFoo'
+binsubstr bar.test$exe 'TestFoo' 'TestSeparateFoo' 'TestLinkedOwnPackage'
 ! binsubstr bar.test$exe 'LocalFoo|ImportedVar|OriginalFuncName'
+
+# Relink the cached test main after evicting Garble's analysis cache.
+rm garble-cache
+exec garble test -c -ldflags=-X=main.unused=changed
 
 # run the tests; OriginalFuncName should be obfuscated
 exec ./bar.test -test.v
+stdout 'test declaration:'
+! stdout 'test declaration: .*\.Test(Foo|Main)$'
 stdout 'PASS.*TestFoo'
 stdout 'PASS.*TestSeparateFoo'
+stdout 'PASS.*TestLinkedFromTestVariant'
+stdout 'PASS.*TestLinkedOwnPackage'
 stdout 'PASS.*TestMockedFoo'
 stdout 'package bar, func name:'
 stdout 'package bar_test, func name:'
 ! stdout 'OriginalFuncName'
 
+# A deferred helper must skip the panic implementation and report its caller.
+cp stdout test.stdout
+exec garble reverse -test . test.stdout
+stdout 'panic_helper_test.go:6: recovered-helper'
+
+# Compare argument forwarding with plain Go using the same payload.
+exec garble test -v . -args payload -overlay=missing.json
+stdout '^--- PASS: TestArgs \('
+
+go test -v . -args payload -overlay=missing.json
+stdout '^--- PASS: TestArgs \('
+stdout 'PASS.*TestFoo'
+stdout 'PASS.*TestSeparateFoo'
+stdout 'PASS.*TestLinkedOwnPackage'
+stdout 'package bar, func name: test/bar\.OriginalFuncName'
+stdout 'package bar_test, func name: test/bar\.OriginalFuncName'
+
 [short] stop # no need to verify this with -short
+
+# A standard-library package that the runtime package itself imports makes the
+# go command rebuild the runtime for the test binary. That copy has to keep the
+# same runtime-only patches as the ordinary package, or the binary dies before
+# the first test runs.
+exec garble test -count=1 -short hash/crc32
+stdout 'ok\s+hash/crc32'
+exec garble test -count=1 -short math/bits
+stdout 'ok\s+math/bits'
+
+# The go command names the copies it instruments for a covered test binary
+# "<pkg> [<forTest>.test]", including the copies of the package's dependencies,
+# and the listing only carries a variant when in-package test files are merged
+# into it. path keeps only external test files, and its test files import
+# io/fs and path/filepath, so a covered run needs the fallback to the packages
+# themselves.
+exec garble test -count=1 -short -cover -run '^TestBase$' path
+stdout 'ok\s+path'
+stdout 'coverage: .* of statements'
+
+# The go command enables coverage for -coverprofile alone, without -cover. The
+# preliminary listing has to request the same coverage import graph, or
+# runtime/coverage is compiled although no listing mentioned it and the build
+# fails with "TOOLEXEC_IMPORTPATH package not found in listed packages".
+exec garble test -count=1 -short -coverprofile=$WORK/cover.out -run '^TestBase$' path
+stdout 'ok\s+path'
+stdout 'coverage: .* of statements'
+grep '^mode: set' $WORK/cover.out
+grep 'path/match.go:' $WORK/cover.out
+
+# The same flag under its explicit test-binary spelling.
+exec garble test -count=1 -short -test.coverprofile=$WORK/cover2.out -run '^TestBase$' path
+stdout 'ok\s+path'
+grep 'path/match.go:' $WORK/cover2.out
+
+# A test binary counts the statements of every covered package of the
+# invocation, including one it does not import: the go command writes that
+# package's meta-data into metafiles.txt and internal/coverage/cfile decodes the
+# collection with encoding/json. Renaming the collection's fields makes the
+# decode fail silently, so the binary counts only the package under test and
+# prints no percentage at all. coveraux is covered by the pattern and tested in
+# the same invocation, but imported by neither test binary.
+go test -count=1 -p 1 -short -coverpkg=test/bar/coveraux,test/bar/sometest ./sometest ./coveraux
+stdout 'ok\s+test/bar/sometest\s+\S+\s+coverage: 0\.0% of statements in test/bar/coveraux, test/bar/sometest'
+exec garble test -count=1 -p 1 -short -coverpkg=test/bar/coveraux,test/bar/sometest ./sometest ./coveraux
+stdout 'ok\s+test/bar/sometest\s+\S+\s+coverage: 0\.0% of statements in test/bar/coveraux, test/bar/sometest'
+
+# cmd/cover decides whether a package needs a hard-coded coverage package ID,
+# writes it into every counter block, and the compiler repeats that decision for
+# the registration it adds to the package's init. cmd/cover is a host tool and
+# sees the original import path, so the compiler must look the ID up under that
+# path too; otherwise a package in internal/coverage's rtPkgs list registers as
+# an ordinary package and reports no coverage at all.
+exec garble test -count=1 -short -cover internal/strconv
+stdout 'ok\s+internal/strconv'
+! stdout 'coverage: 0\.0% of statements'
+! stdout 'internal error in coverage meta-data tracking'
+
+# The packages garble patches by source file name are compiled from
+# "<base>.cover.go" copies when they are covered, so a rule keyed on the plain
+# file name would skip exactly the source that ends up in the test binary.
+# internal/abi's pclntab magic and reflect's method lookup are two such rules:
+# without them the covered binary dies at startup or panics in a reflected
+# method call, while the same packages pass uncovered.
+exec garble test -count=1 -short -cover internal/abi
+stdout 'ok\s+internal/abi'
+exec garble test -count=1 -cover -run '^TestMethodValueCallABI$' reflect
+stdout 'ok\s+reflect'
+
+# Tiny mode patches the runtime's own files as text: the entry offsets, the
+# stripped functions and the funcpkgpath guard all have to reach the covered
+# copies as well, or garble's own stripping validation trips over the file names
+# it never saw.
+exec garble -tiny test -count=1 -short -cover -run '^TestGcSys$' runtime
+stdout 'ok\s+runtime'
 
 # Also check that many packages test fine, including a main package and multiple
 # test packages.
@@ -35,11 +136,20 @@ stdout 'SKIP.*TestWithFlag'
 stdout 'package bar, func name:'
 stdout 'package bar_test, func name:'
 ! stdout 'OriginalFuncName'
+stdout 'PASS.*TestExternalFieldNames'
 stdout '\?\s+test/bar/mocks\s'
 stdout '\?\s+test/bar/somemain\s'
 stdout 'ok\s+test/bar/somemaintest\s'
 stdout 'ok\s+test/bar/sometest\s'
 stdout 'ok\s+test/bar/exporttest\s'
+
+# A test build lists each tested package's plain form only because -export asks
+# for its export data, and the binary imports the variant instead. Assembly
+# which needs a go_asm.h constant of a type only the test files declare fails
+# in that unbuilt plain form while the test variant assembles, so go test
+# passes where plain go build fails; the listing error of a form no package
+# imports must not be fatal here either.
+stdout 'ok\s+test/bar/asmtest\s'
 
 # verify that an unknown test flag does not consume a following build flag
 exec garble test . -withflag -tags testprefix -v
@@ -54,12 +164,15 @@ stdout 'gathering baseline coverage:'
 go test -fuzz=FuzzGuided -fuzztime=1x -run='^$' .
 stdout 'gathering baseline coverage:'
 
-# verify with regular cmd/go; OriginalFuncName should appear
-go test -v
-stdout 'PASS.*TestFoo'
-stdout 'PASS.*TestSeparateFoo'
-stdout 'package bar, func name: test/bar\.OriginalFuncName'
-stdout 'package bar_test, func name: test/bar\.OriginalFuncName'
+# -asan must keep internal/fuzz's counter globals out of ASan redzones. The
+# linker replaces those globals, so they stay zero-size and adjacent; hashing
+# their names makes the compiler's exemption miss and instruments them, and the
+# coverage read aborts the fuzzing worker.
+[linux] [amd64] [cgo] go test -asan -fuzz=FuzzGuided -fuzztime=1x -run='^$' .
+[linux] [amd64] [cgo] stdout 'gathering baseline coverage:'
+[linux] [amd64] [cgo] exec garble -seed=AAAAAAAAAAA test -asan -fuzz=FuzzGuided -fuzztime=1x -run='^$' .
+[linux] [amd64] [cgo] stdout 'gathering baseline coverage:'
+
 -- go.mod --
 module test/bar
 
@@ -87,6 +200,9 @@ package bar
 
 import (
 	"encoding/xml"
+	"fmt"
+	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -96,6 +212,10 @@ type Book struct {
 }
 
 func TestFoo(t *testing.T) {
+	for _, fn := range []any{TestFoo, TestMain} {
+		name := runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name()
+		t.Logf("test declaration: %s", name)
+	}
 	data, err := xml.Marshal(&Book{Title: "My book"})
 	if err != nil || string(data) != "<book>My book</book>" {
 		t.Fatalf("XML reflection: %s, %v", data, err)
@@ -116,6 +236,105 @@ func FuzzGuided(f *testing.F) {
 	})
 }
 
+// FieldNames reports the field names reflection gives for v.
+//
+// This file is part of the package under test, which the test binary compiles
+// only as a variant, while v's type is declared in the external test package.
+// That package names this one by its plain import path, so the reflected
+// parameters have to be recorded under the same spelling on both sides.
+func FieldNames(v any) string {
+	t := reflect.TypeOf(v)
+	names := make([]string, 0, t.NumField())
+	for i := range t.NumField() {
+		names = append(names, t.Field(i).Name)
+	}
+	return fmt.Sprint(names)
+}
+
+// TypeName reports the type name reflection gives for v.
+func TypeName(v any) string { return reflect.TypeOf(v).Name() }
+
+// MapKeyName reports the key type name of a map value, the sibling position of
+// a reflected type that is not a struct field.
+func MapKeyName[K comparable, V any](m map[K]V) string { return reflect.TypeOf(m).Key().Name() }
+
+-- reflect_error_test.go --
+package bar
+
+import (
+	"reflect"
+	"runtime"
+	"testing"
+)
+
+func TestReflectValueErrorMethod(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method any
+		call   func()
+	}{
+		{"Bool", reflect.Value.Bool, func() { reflect.ValueOf(1).Bool() }},
+		{"SetInt", reflect.Value.SetInt, func() { reflect.Value{}.SetInt(1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := runtime.FuncForPC(reflect.ValueOf(tc.method).Pointer()).Name()
+			defer func() {
+				value, ok := recover().(*reflect.ValueError)
+				if !ok {
+					t.Fatal("expected ValueError")
+				}
+				if value.Method != want {
+					t.Errorf("ValueError.Method = %q, want calling method %q", value.Method, want)
+				}
+			}()
+			tc.call()
+		})
+	}
+}
+
+-- panic_helper_test.go --
+package bar
+
+import "testing"
+
+func TestPanicHelper(t *testing.T) {
+	panicHelper(t)
+}
+
+func panicHelper(t *testing.T) {
+	t.Helper()
+	defer func() {
+		t.Helper()
+		if recover() != nil {
+			t.Log("recovered-helper")
+		}
+	}()
+	panic("helper panic")
+}
+
+-- linkname_self_test.go --
+package bar
+
+import (
+	"testing"
+
+	_ "unsafe" // for go:linkname
+)
+
+// The directive names a symbol of this package, which this file is compiled
+// into as the test variant "test/bar [test/bar.test]". No import of the
+// package's own path can satisfy garble's dependency check, so the variant has
+// to count as the package the directive names.
+//
+//go:linkname linkedLocalFoo test/bar.LocalFoo
+func linkedLocalFoo() string
+
+func TestLinkedOwnPackage(t *testing.T) {
+	if got := linkedLocalFoo(); got != "Foo" {
+		t.Fatalf("linkedLocalFoo() = %q, want %q", got, "Foo")
+	}
+}
+
 -- tagged_test.go --
 //go:build testprefix
 
@@ -129,13 +348,23 @@ package bar_test
 
 import (
 	"flag"
+	"reflect"
 	"testing"
+
+	_ "unsafe" // for go:linkname
 
 	"test/bar"
 	"test/bar/mocks"
 )
 
 var withFlag = flag.Bool("withflag", false, "")
+
+// The one-argument directive names the symbol of this package, which mocks
+// writes from its own test variant. Both sides have to agree on the
+// obfuscated name or the test binary does not link.
+//
+//go:linkname linkedValue
+func linkedValue() string
 
 func TestSeparateFoo(t *testing.T) {
 	t.Log(bar.ImportedVar)
@@ -145,15 +374,56 @@ func TestSeparateFoo(t *testing.T) {
 	t.Logf("package bar_test, func name: %s", bar.OriginalFuncName())
 }
 
+func TestLinkedFromTestVariant(t *testing.T) {
+	if got := linkedValue(); got != "linked" {
+		t.Fatalf("linkedValue() = %q, want %q", got, "linked")
+	}
+}
+
 func TestMockedFoo(t *testing.T) {
 	if mocks.Foo() != "Foo" {
 		t.FailNow()
+	}
+	// Reflecting a type of a package compiled only as a test variant must
+	// resolve the variant rather than crash on a missing bare package.
+	field := reflect.TypeOf(mocks.Payload{}).Field(0)
+	if field.Name != "Value" {
+		t.Fatalf("reflected field name: %s", field.Name)
+	}
+}
+
+// externalConfig is declared in the external test package and reflected from
+// the package under test, which is compiled only as a test variant.
+type externalConfig struct {
+	ExternalAlpha string
+	ExternalBeta  int
+}
+
+func TestExternalFieldNames(t *testing.T) {
+	if got := bar.FieldNames(externalConfig{}); got != "[ExternalAlpha ExternalBeta]" {
+		t.Fatalf("reflected field names: %s", got)
+	}
+	if got := bar.TypeName(externalConfig{}); got != "externalConfig" {
+		t.Fatalf("reflected type name: %s", got)
+	}
+	if got := bar.MapKeyName(map[externalConfig]int{}); got != "externalConfig" {
+		t.Fatalf("reflected map key name: %s", got)
 	}
 }
 
 func TestWithFlag(t *testing.T) {
 	if !*withFlag {
 		t.Skip()
+	}
+}
+
+func TestArgs(t *testing.T) {
+	if flag.NArg() == 0 {
+		t.Skip("no arguments")
+	}
+	want := []string{"payload", "-overlay=missing.json"}
+	if got := flag.Args(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("flag.Args() = %q, want %q", got, want)
 	}
 }
 
@@ -217,6 +487,87 @@ func TestFoo(t *testing.T) {}
 // import path when building the test binary.
 package mocks
 
-import "test/bar"
+import (
+	_ "unsafe" // for go:linkname
+
+	"test/bar"
+)
 
 func Foo() string { return bar.LocalFoo() }
+
+// linkedValue is called through the external test package's directive of the
+// same name, which is the only reference the linker sees.
+//
+//go:linkname linkedValue test/bar_test.linkedValue
+func linkedValue() string { return "linked" }
+
+type Payload struct {
+	Value string
+}
+
+-- asmtest/asmtest_amd64.go --
+//go:build amd64
+
+package asmtest
+
+// off returns the offset of Outer's B field, from go_asm.h.
+func off() int64
+
+-- asmtest/asmtest_amd64.s --
+#include "textflag.h"
+#include "go_asm.h"
+
+TEXT ·off(SB), NOSPLIT, $0-8
+	MOVQ $Outer_B, AX
+	MOVQ AX, ret+0(FP)
+	RET
+
+-- asmtest/asmtest_other.go --
+//go:build !amd64
+
+package asmtest
+
+// off reads a go_asm.h constant on amd64, which only that architecture
+// assembles; elsewhere the package has to build without the offset.
+func off() int64 { return 8 }
+
+-- asmtest/asmtest_test.go --
+package asmtest
+
+import "testing"
+
+// Outer is declared in the test files only, so the variant's go_asm.h has its
+// B field offset while a plain compile of this package has no such type and
+// fails to assemble.
+type Outer struct {
+	embedded
+	B int64
+}
+
+type embedded struct{ A int32 }
+
+func TestOff(t *testing.T) {
+	if got := off(); got != 8 {
+		t.Fatalf("offset = %d, want 8", got)
+	}
+}
+
+-- coveraux/cover.go --
+// Package coveraux is covered by a -coverpkg pattern and tested in the same
+// invocation, but imported by no other test binary of that invocation.
+package coveraux
+
+// Aux counts as three statements, all uncovered by the test below.
+func Aux(x int) int {
+	if x > 0 {
+		return x + 1
+	}
+	return -x
+}
+
+-- coveraux/cover_test.go --
+package coveraux
+
+import "testing"
+
+func TestNothing(t *testing.T) {}

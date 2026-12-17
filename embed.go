@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"strconv"
 	"strings"
 
 	"mvdan.cc/garble/internal/literals"
@@ -63,6 +64,18 @@ func (tf *transformer) obfuscateEmbeds(files []*ast.File, flags []string) error 
 				var patterns []string
 				for _, comment := range doc.List {
 					if !strings.HasPrefix(comment.Text, "//go:embed ") {
+						// cmd/go collects the patterns of a directive with any
+						// Unicode space after the name, while cmd/compile only
+						// reads "//go:embed" and "//go:embed ". A directive
+						// separated by a tab or a no-break space therefore
+						// reaches the embedcfg although the compiler ignores it
+						// and leaves the variable at its zero value, so account
+						// for its files without rewriting the declaration.
+						for _, pattern := range ignoredEmbedPatterns(comment.Text) {
+							for _, name := range cfg.Patterns[pattern] {
+								used[name] = true
+							}
+						}
 						continue
 					}
 					directive, ok := ast.ParseDirective(comment.Slash, comment.Text)
@@ -143,9 +156,29 @@ func (tf *transformer) obfuscateEmbeds(files []*ast.File, flags []string) error 
 				if tf.embeddedValues == nil {
 					tf.embeddedValues = make(map[ast.Expr]literals.EmbeddedValue)
 				}
-				tf.embeddedValues[expr] = literals.EmbeddedValue{Data: plain, String: isString}
-				if _, named := types.Unalias(obj.Type()).(*types.Named); named {
-					expr = &ast.CallExpr{Fun: spec.Type, Args: []ast.Expr{expr}}
+				declared := types.Unalias(obj.Type())
+				// A slice of a defined byte type cannot be converted from a []byte,
+				// because Go's slice conversions need identical element types. A
+				// string converts to either spelling, so decode those values as one
+				// and convert the result to the declared type.
+				fromString := false
+				if !isString {
+					if slice, ok := declared.Underlying().(*types.Slice); ok &&
+						!types.Identical(slice.Elem(), types.Typ[types.Byte]) {
+						fromString = true
+					}
+				}
+				tf.embeddedValues[expr] = literals.EmbeddedValue{Data: plain, String: isString || fromString}
+				if _, named := declared.(*types.Named); named || fromString {
+					conv := &ast.CallExpr{Fun: spec.Type, Args: []ast.Expr{expr}, Lparen: expr.Pos()}
+					expr = conv
+				}
+				if fromString {
+					// An embedded slice has len == cap in plain Go, while a string
+					// conversion may leave a larger capacity, so cap it at the
+					// statically known plaintext length.
+					size := &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(len(plain)), ValuePos: expr.Pos()}
+					expr = &ast.SliceExpr{X: expr, High: size, Max: size, Lbrack: expr.Pos(), Rbrack: size.Pos()}
 				}
 				spec.Values = []ast.Expr{expr}
 				// Keep comments attached to the AST, but remove only consumed directives.
@@ -167,4 +200,24 @@ func (tf *transformer) obfuscateEmbeds(files []*ast.File, flags []string) error 
 		}
 	}
 	return nil
+}
+
+// ignoredEmbedPatterns returns the patterns of a comment that cmd/go read as a
+// //go:embed directive but cmd/compile does not, because its separator is not
+// the single space the compiler requires.
+func ignoredEmbedPatterns(text string) []string {
+	directive, ok := ast.ParseDirective(token.NoPos, text)
+	if !ok || directive.Tool != "go" || directive.Name != "embed" {
+		return nil
+	}
+	args, err := directive.ParseArgs()
+	if err != nil {
+		// cmd/go ignores a malformed directive, and the compiler never reads it.
+		return nil
+	}
+	patterns := make([]string, 0, len(args))
+	for _, arg := range args {
+		patterns = append(patterns, arg.Arg)
+	}
+	return patterns
 }

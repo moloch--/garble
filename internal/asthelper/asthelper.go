@@ -9,7 +9,18 @@ import (
 	"go/constant"
 	"go/token"
 	"strconv"
+	"strings"
 )
+
+// LinknameFields splits a linkname directive the compiler recognizes.
+// cmd/compile requires a literal space after the directive name, even
+// though go/ast.ParseDirective accepts any Unicode space there.
+func LinknameFields(text string) []string {
+	if !strings.HasPrefix(text, "//go:linkname ") && !strings.HasPrefix(text, "//go:linknamestd ") {
+		return nil
+	}
+	return strings.Fields(text)
+}
 
 // StringLit returns an ast.BasicLit of kind STRING
 func StringLit(value string) *ast.BasicLit {
@@ -47,12 +58,8 @@ func CallExpr(fun ast.Expr, args ...ast.Expr) *ast.CallExpr {
 func LambdaCall(params *ast.FieldList, resultType ast.Expr, block *ast.BlockStmt, args []ast.Expr) *ast.CallExpr {
 	funcLit := &ast.FuncLit{
 		Type: &ast.FuncType{
-			Params: params,
-			Results: &ast.FieldList{
-				List: []*ast.Field{
-					{Type: resultType},
-				},
-			},
+			Params:  params,
+			Results: &ast.FieldList{List: []*ast.Field{Field(resultType)}},
 		},
 		Body: block,
 	}
@@ -79,12 +86,7 @@ func ExprStmt(expr ast.Expr) *ast.ExprStmt {
 // DataToByteSlice turns a byte slice like []byte{1, 2, 3} into an AST
 // expression
 func DataToByteSlice(data []byte) *ast.CallExpr {
-	return &ast.CallExpr{
-		Fun: &ast.ArrayType{
-			Elt: &ast.Ident{Name: "byte"},
-		},
-		Args: []ast.Expr{StringLit(string(data))},
-	}
+	return CallExpr(ByteSliceType(), StringLit(string(data)))
 }
 
 // DataToArray turns a byte slice like []byte{1, 2, 3} into an AST
@@ -94,14 +96,7 @@ func DataToArray(data []byte) *ast.CompositeLit {
 	for i, b := range data {
 		elts[i] = IntLit(int(b))
 	}
-
-	return &ast.CompositeLit{
-		Type: &ast.ArrayType{
-			Len: IntLit(len(data)),
-			Elt: ast.NewIdent("byte"),
-		},
-		Elts: elts,
-	}
+	return &ast.CompositeLit{Type: ByteArrayType(int64(len(data))), Elts: elts}
 }
 
 // SelectExpr "x.sel"
@@ -206,10 +201,39 @@ func ConstToAst(val constant.Value) ast.Expr {
 	case constant.Int:
 		return &ast.BasicLit{Kind: token.INT, Value: val.ExactString()}
 	case constant.Float:
-		return &ast.BasicLit{Kind: token.FLOAT, Value: val.String()}
+		return floatExpr(val)
 	case constant.Complex:
 		return CallExprByName("complex", ConstToAst(constant.Real(val)), ConstToAst(constant.Imag(val)))
 	default:
 		panic("unreachable")
 	}
+}
+
+// floatExpr renders a floating-point constant as an expression that evaluates
+// to exactly the constant's own value. Value.String reports a decimal
+// approximation rounded to six significant digits, so re-emitting a constant
+// that way changes the value the transformed program computes.
+func floatExpr(val constant.Value) ast.Expr {
+	num, den, isRatio := strings.Cut(val.ExactString(), "/")
+	if !isRatio {
+		return floatLit(num)
+	}
+	// An exact ratio is a rational constant. Written as division of two
+	// integers, source Go would divide them as integers, so the numerator is
+	// spelled as a floating-point literal to keep the exact quotient.
+	return &ast.BinaryExpr{
+		X:  floatLit(num),
+		Op: token.QUO,
+		Y:  floatLit(den),
+	}
+}
+
+// floatLit spells an exact integer or hexadecimal float as a floating-point
+// literal. A bare integer would become an integer constant, which changes the
+// kind of the constant and, for a large numerator or denominator, overflows it.
+func floatLit(s string) *ast.BasicLit {
+	if !strings.ContainsAny(s, ".ep") {
+		s += ".0"
+	}
+	return &ast.BasicLit{Kind: token.FLOAT, Value: s}
 }

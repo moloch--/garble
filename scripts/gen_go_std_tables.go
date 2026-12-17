@@ -26,24 +26,6 @@ import (
 	"text/template"
 )
 
-type goPlatform struct {
-	GOOS, GOARCH string
-	Priority     int // smaller wins when deduplicating
-}
-
-func (p goPlatform) String() string {
-	return fmt.Sprintf("%s/%s", p.GOOS, p.GOARCH)
-}
-
-// Cover the three main OSes, WASI, and a variety of x86/Arm and 64/32 bit
-// platforms when calling `go list` commands to ensure we find all relevant
-// packages.
-var goPlatforms = []goPlatform{
-	{"linux", "amd64", 1},
-	{"darwin", "arm64", 2},
-	{"windows", "386", 3},
-	{"wasip1", "wasm", 4},
-}
 var goVersions = []string{"go1.27.0"}
 
 var tmplTables = template.Must(template.New("").Parse(`
@@ -58,6 +40,18 @@ package main
 // and related checks.
 var runtimePkgPaths = []string{
 {{- range $path := .RuntimePkgPaths }}
+	"{{ $path.String }}", // {{ $path.GoVersionLang }}
+{{- end }}
+}
+
+// objabiSpecialPkgPaths lists every package path named by a list in
+// cmd/internal/objabi's pkgspecial.go: runtime packages, packages without
+// sanitizer instrumentation, packages without race memory instrumentation, and
+// packages whose assembly may use ABI selectors. The compiler and assembler
+// look those properties up by package path, so an obfuscated path must be
+// mapped back to the original one or the property is silently lost.
+var objabiSpecialPkgPaths = []string{
+{{- range $path := .ObjabiSpecialPkgPaths }}
 	"{{ $path.String }}", // {{ $path.GoVersionLang }}
 {{- end }}
 }
@@ -87,6 +81,17 @@ var compilerIntrinsics = map[string]map[string]bool{
 {{- end }}
 }
 
+// compilerNamedFunctions keep their Go names until compiler symbol emission.
+var compilerNamedFunctions = map[string]map[string]bool{
+{{- range $pkg := .CompilerNamedFunctions }}
+	"{{ $pkg.Path }}": {
+{{- range $name := $pkg.Names }}
+		"{{ $name.String }}": true, // {{ $name.GoVersionLang }}
+{{- end }}
+	},
+{{- end }}
+}
+
 // builtinSymbols lists generated compiler, assembler, and linker symbol-name
 // contracts which must survive runtime obfuscation.
 var builtinSymbols = map[string][]string{
@@ -105,11 +110,13 @@ var reflectSkipPkg = map[string]bool{
 `[1:]))
 
 type tmplData struct {
-	GoVersions          []string
-	RuntimePkgPaths     []versionedString
-	RuntimeAndLinknamed []versionedString
-	CompilerIntrinsics  []tmplIntrinsic
-	BuiltinSymbols      []tmplIntrinsic
+	GoVersions             []string
+	RuntimePkgPaths        []versionedString
+	ObjabiSpecialPkgPaths  []versionedString
+	RuntimeAndLinknamed    []versionedString
+	CompilerIntrinsics     []tmplIntrinsic
+	CompilerNamedFunctions []tmplIntrinsic
+	BuiltinSymbols         []tmplIntrinsic
 }
 
 type tmplIntrinsic struct {
@@ -121,14 +128,9 @@ func (t tmplIntrinsic) Compare(t2 tmplIntrinsic) int {
 	return cmp.Compare(t.Path, t2.Path)
 }
 
-func (t tmplIntrinsic) Equal(t2 tmplIntrinsic) bool {
-	return t.Compare(t2) == 0
-}
-
 type versionedString struct {
 	String        string
 	GoVersionLang string
-	Platform      goPlatform
 }
 
 func (v versionedString) Compare(v2 versionedString) int {
@@ -136,11 +138,7 @@ func (v versionedString) Compare(v2 versionedString) int {
 		return c
 	}
 	// Negated so that newer Go versions go first.
-	if c := -cmp.Compare(v.GoVersionLang, v2.GoVersionLang); c != 0 {
-		return c
-	}
-	// Platforms with a lower priority go first.
-	return cmp.Compare(v.Platform.Priority, v2.Platform.Priority)
+	return -cmp.Compare(v.GoVersionLang, v2.GoVersionLang)
 }
 
 func (v versionedString) Equal(v2 versionedString) bool {
@@ -149,12 +147,9 @@ func (v versionedString) Equal(v2 versionedString) bool {
 	return v.String == v2.String
 }
 
-func cmdGo(goVersion string, platform goPlatform, args ...string) versionedString {
+func cmdGo(goVersion string, args ...string) versionedString {
 	cmd := exec.Command("go", args...)
 	cmd.Env = append(cmd.Environ(), "GOTOOLCHAIN="+goVersion)
-	if platform.GOOS != "" {
-		cmd.Env = append(cmd.Env, "GOOS="+platform.GOOS, "GOARCH="+platform.GOARCH)
-	}
 	out, err := cmd.Output()
 	if err != nil {
 		panic(err)
@@ -162,7 +157,6 @@ func cmdGo(goVersion string, platform goPlatform, args ...string) versionedStrin
 	return versionedString{
 		String:        string(bytes.TrimSpace(out)), // no trailing newline
 		GoVersionLang: version.Lang(goVersion),
-		Platform:      platform,
 	}
 }
 
@@ -174,26 +168,39 @@ func readFile(path string) string {
 	return string(data)
 }
 
-func lines(vs versionedString) []versionedString {
-	split := strings.Split(vs.String, "\n")
-	var versioned []versionedString
-	for _, s := range split {
-		versioned = append(versioned, versionedString{
-			String:        s,
-			GoVersionLang: vs.GoVersionLang,
-			Platform:      vs.Platform,
-		})
+// parseToolFile parses one Go source file from the toolchain. The generator
+// cannot continue without its input, so a read or syntax error panics.
+func parseToolFile(path string, mode parser.Mode) *ast.File {
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, mode)
+	if err != nil {
+		panic(err)
 	}
-	return versioned
+	return file
 }
 
 var rxLinkname = regexp.MustCompile(`^//go:linkname .* ([^.]*)\.[^.]*$`)
 var rxIntrinsic = regexp.MustCompile(`\b(add|addF|alias)\("([^"]*)", "([^"]*)",`)
-var rxStringEntry = regexp.MustCompile(`^\s*"([^"]+)",$`)
+
+// SIMD intrinsics register through the simdPackage constant or a helper which
+// repeats its path, so the literal-path pattern above never matches them.
+var (
+	rxSimdIntrinsic = regexp.MustCompile(`\b(?:add|addF)\(simdPackage, "([^"]*)"`)
+	rxSimdHelper    = regexp.MustCompile(`\baddWasmSIMD\("([^"]*)", "([^"]*)"`)
+	rxSimdPackage   = regexp.MustCompile(`(?m)^const simdPackage = "([^"]*)"$`)
+)
 var rxBuiltinEntry = regexp.MustCompile(`^\s*\{"([^"]+)", [01]\},$`)
 var rxRuntimeSymbol = regexp.MustCompile(`^runtime\.[A-Za-z0-9_]+$`)
 var rxRuntimeTypeSymbol = regexp.MustCompile(`^type:runtime\.[A-Za-z0-9_]+$`)
 var rxLocalLinkname = regexp.MustCompile(`^//go:linkname ([^ ]+)$`)
+
+// addSymbol appends one symbol name under path, tagged with the Go version of
+// the toolchain source it was read from.
+func addSymbol(symbols map[string][]versionedString, path, name string, goroot versionedString) {
+	symbols[path] = append(symbols[path], versionedString{
+		String:        name,
+		GoVersionLang: goroot.GoVersionLang,
+	})
+}
 
 func addVersionedSymbol(symbols map[string][]versionedString, fullName string, goroot versionedString) {
 	dot := strings.LastIndexByte(fullName, '.')
@@ -201,10 +208,35 @@ func addVersionedSymbol(symbols map[string][]versionedString, fullName string, g
 		panic(fmt.Sprintf("invalid builtin symbol %q", fullName))
 	}
 	path, name := fullName[:dot], fullName[dot+1:]
-	symbols[path] = append(symbols[path], versionedString{
-		String:        name,
-		GoVersionLang: goroot.GoVersionLang,
-	})
+	addSymbol(symbols, path, name, goroot)
+}
+
+// addSimdIntrinsics adds the receiver-qualified intrinsic names registered in
+// ssagen's SIMD files, which the literal-path pattern above cannot see. The
+// compiler resolves the receiver type and the method as two declarations, so
+// the names stay whole here and buildSymbolMap splits them.
+func addSimdIntrinsics(symbols map[string][]versionedString, goroot versionedString) {
+	dir := filepath.Join(goroot.String, "src", "cmd", "compile", "internal", "ssagen")
+	match := rxSimdPackage.FindStringSubmatch(readFile(filepath.Join(dir, "intrinsics.go")))
+	if match == nil {
+		panic("simdPackage constant not found in ssagen/intrinsics.go")
+	}
+	simdPath := match[1]
+	for _, fileName := range []string{
+		"intrinsics.go",
+		"simdAMD64intrinsics.go",
+		"simdARM64intrinsics.go",
+		"simdWasmintrinsics.go",
+	} {
+		for line := range strings.SplitSeq(readFile(filepath.Join(dir, fileName)), "\n") {
+			if m := rxSimdIntrinsic.FindStringSubmatch(line); m != nil {
+				addSymbol(symbols, simdPath, m[1], goroot)
+			}
+			if m := rxSimdHelper.FindStringSubmatch(line); m != nil {
+				addSymbol(symbols, m[1], m[2], goroot)
+			}
+		}
+	}
 }
 
 func groupedSymbols(symbols map[string][]versionedString) []tmplIntrinsic {
@@ -216,6 +248,49 @@ func groupedSymbols(symbols map[string][]versionedString) []tmplIntrinsic {
 	}
 	slices.SortFunc(groups, tmplIntrinsic.Compare)
 	return groups
+}
+
+func compilerNamedFunctions(goroots []versionedString) []tmplIntrinsic {
+	// Use the portable implementation files, not test files, assembly stubs,
+	// or the neighboring linkname aliases in math/bits/bits_errors.go.
+	implementations := map[string]string{
+		"internal/byteorder":    "byteorder.go",
+		"internal/runtime/math": "math.go",
+		"math/bits":             "bits.go",
+	}
+	symbols := make(map[string][]versionedString)
+	for _, goroot := range goroots {
+		for path, filename := range implementations {
+			source := filepath.Join(goroot.String, "src", path, filename)
+			file := parseToolFile(source, parser.ParseComments|parser.SkipObjectResolution)
+			for _, comment := range file.Comments {
+				for _, c := range comment.List {
+					if strings.HasPrefix(c.Text, "//go:build ") || strings.HasPrefix(c.Text, "// +build ") {
+						panic(fmt.Sprintf("late renaming requires a portable implementation: %s", source))
+					}
+				}
+			}
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Recv != nil || fn.Name.Name == "init" || fn.Name.Name == "_" {
+					continue
+				}
+				if fn.Type.TypeParams != nil || fn.Body == nil || fn.Doc != nil && slices.ContainsFunc(fn.Doc.List, func(c *ast.Comment) bool {
+					return strings.HasPrefix(c.Text, "//go:")
+				}) {
+					panic(fmt.Sprintf("late renaming of %s.%s needs an ABI audit", path, fn.Name.Name))
+				}
+				for node := range ast.Preorder(fn.Body) {
+					switch node.(type) {
+					case *ast.FuncLit, *ast.GoStmt, *ast.DeferStmt:
+						panic(fmt.Sprintf("late renaming of %s.%s needs an audit of derived symbols", path, fn.Name.Name))
+					}
+				}
+				addSymbol(symbols, path, fn.Name.Name, goroot)
+			}
+		}
+	}
+	return groupedSymbols(symbols)
 }
 
 func calledName(call *ast.CallExpr) string {
@@ -243,10 +318,7 @@ func isSymbolNameExpr(expr ast.Expr) bool {
 }
 
 func runtimeSymbolsInToolFile(path string) []string {
-	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
-	if err != nil {
-		panic(err)
-	}
+	file := parseToolFile(path, 0)
 	var symbols []string
 	addName := func(value string) {
 		switch {
@@ -357,9 +429,24 @@ func runtimeSymbolsInToolFile(path string) []string {
 	return symbols
 }
 
+func allocationHelperName(name string) bool {
+	for _, prefix := range []string{"mallocgcSmallNoScanSC", "mallocgcSmallScanNoHeaderSC", "mallocgcTinySC"} {
+		if suffix, ok := strings.CutPrefix(name, prefix); ok && suffix != "" {
+			for _, digit := range suffix {
+				if digit < '0' || digit > '9' {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func runtimeSourceContracts(goroot versionedString) []string {
 	root := filepath.Join(goroot.String, "src", "runtime")
 	var symbols []string
+	allocationHelpers := make(map[string]bool)
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -374,9 +461,16 @@ func runtimeSourceContracts(goroot versionedString) []string {
 		for _, decl := range file.Decls {
 			switch decl := decl.(type) {
 			case *ast.FuncDecl:
-				if decl.Body == nil && (strings.HasPrefix(decl.Name.Name, "panicExtend") ||
-					strings.HasPrefix(decl.Name.Name, "gcWriteBarrier")) {
-					symbols = append(symbols, "runtime."+decl.Name.Name)
+				name := decl.Name.Name
+				if decl.Body == nil && (strings.HasPrefix(name, "panicExtend") ||
+					strings.HasPrefix(name, "gcWriteBarrier")) {
+					symbols = append(symbols, "runtime."+name)
+				}
+				// The compiler synthesizes numbered allocation helper lookups.
+				// Extract complete declarations rather than guessing a range.
+				if allocationHelperName(name) {
+					allocationHelpers[name] = true
+					symbols = append(symbols, "runtime."+name)
 				}
 			case *ast.GenDecl:
 				for _, spec := range decl.Specs {
@@ -392,6 +486,16 @@ func runtimeSourceContracts(goroot versionedString) []string {
 	if err != nil {
 		panic(err)
 	}
+	// The allocation tables are an independent consumer of the generated
+	// declarations. A missing declaration must not silently shrink the map.
+	tablesPath := filepath.Join(root, "malloc_tables_generated.go")
+	tables := parseToolFile(tablesPath, 0)
+	ast.Inspect(tables, func(node ast.Node) bool {
+		if ident, ok := node.(*ast.Ident); ok && allocationHelperName(ident.Name) && !allocationHelpers[ident.Name] {
+			panic(fmt.Sprintf("allocation table references missing runtime helper %s", ident.Name))
+		}
+		return true
+	})
 	for line := range strings.SplitSeq(readFile(filepath.Join(root, "linkname_shim.go")), "\n") {
 		if match := rxLocalLinkname.FindStringSubmatch(line); match != nil {
 			symbols = append(symbols, "runtime."+match[1])
@@ -476,25 +580,6 @@ func generateBuiltinSymbols(goroots []versionedString) []tmplIntrinsic {
 			{"link/internal/ld/data.go", `"internal/fuzz._ecounters"`, "internal/fuzz._ecounters"},
 			{"compile/internal/typecheck/builtin.go", `{"initHook", funcTag`, "runtime/coverage.initHook"},
 			{"compile/internal/ir/abi.go", `== "reflectcall"`, "runtime.reflectcall"},
-			// internal/byteorder helpers the inliner marks as cheap by name.
-			{"compile/internal/inline/inl.go", `"LEUint16"`, "internal/byteorder.LEUint16"},
-			{"compile/internal/inline/inl.go", `"LEUint32"`, "internal/byteorder.LEUint32"},
-			{"compile/internal/inline/inl.go", `"LEUint64"`, "internal/byteorder.LEUint64"},
-			{"compile/internal/inline/inl.go", `"BEUint16"`, "internal/byteorder.BEUint16"},
-			{"compile/internal/inline/inl.go", `"BEUint32"`, "internal/byteorder.BEUint32"},
-			{"compile/internal/inline/inl.go", `"BEUint64"`, "internal/byteorder.BEUint64"},
-			{"compile/internal/inline/inl.go", `"LEPutUint16"`, "internal/byteorder.LEPutUint16"},
-			{"compile/internal/inline/inl.go", `"LEPutUint32"`, "internal/byteorder.LEPutUint32"},
-			{"compile/internal/inline/inl.go", `"LEPutUint64"`, "internal/byteorder.LEPutUint64"},
-			{"compile/internal/inline/inl.go", `"BEPutUint16"`, "internal/byteorder.BEPutUint16"},
-			{"compile/internal/inline/inl.go", `"BEPutUint32"`, "internal/byteorder.BEPutUint32"},
-			{"compile/internal/inline/inl.go", `"BEPutUint64"`, "internal/byteorder.BEPutUint64"},
-			{"compile/internal/inline/inl.go", `"LEAppendUint16"`, "internal/byteorder.LEAppendUint16"},
-			{"compile/internal/inline/inl.go", `"LEAppendUint32"`, "internal/byteorder.LEAppendUint32"},
-			{"compile/internal/inline/inl.go", `"LEAppendUint64"`, "internal/byteorder.LEAppendUint64"},
-			{"compile/internal/inline/inl.go", `"BEAppendUint16"`, "internal/byteorder.BEAppendUint16"},
-			{"compile/internal/inline/inl.go", `"BEAppendUint32"`, "internal/byteorder.BEAppendUint32"},
-			{"compile/internal/inline/inl.go", `"BEAppendUint64"`, "internal/byteorder.BEAppendUint64"},
 		}
 		for _, special := range specials {
 			contents := readFile(filepath.Join(cmdRoot, special.file))
@@ -507,35 +592,65 @@ func generateBuiltinSymbols(goroots []versionedString) []tmplIntrinsic {
 	return groupedSymbols(symbols)
 }
 
-func main() {
-	var goroots []versionedString
-	for _, goVersion := range goVersions {
-		goroots = append(goroots, cmdGo(goVersion, goPlatform{}, "env", "GOROOT"))
-	}
-
-	var runtimePkgPaths []versionedString
+// pkgSpecialListPaths reads one package list from cmd/internal/objabi's
+// pkgspecial.go for every supported Go root. The declaration is parsed rather
+// than grepped, so a single-line list and a block list both yield their
+// entries.
+func pkgSpecialListPaths(goroots []versionedString, listName string) []versionedString {
+	var paths []versionedString
 	for _, goroot := range goroots {
-		inRuntimePkgs := false
-		for line := range strings.SplitSeq(readFile(filepath.Join(
-			goroot.String, "src", "cmd", "internal", "objabi", "pkgspecial.go",
-		)), "\n") {
-			switch {
-			case line == "var runtimePkgs = []string{":
-				inRuntimePkgs = true
-			case inRuntimePkgs && line == "}":
-				inRuntimePkgs = false
-			case inRuntimePkgs:
-				if match := rxStringEntry.FindStringSubmatch(line); match != nil {
-					runtimePkgPaths = append(runtimePkgPaths, versionedString{
-						String:        match[1],
-						GoVersionLang: goroot.GoVersionLang,
-					})
+		path := filepath.Join(goroot.String, "src", "cmd", "internal", "objabi", "pkgspecial.go")
+		file := parseToolFile(path, 0)
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				valueSpec, ok := spec.(*ast.ValueSpec)
+				if !ok || len(valueSpec.Names) != 1 || valueSpec.Names[0].Name != listName || len(valueSpec.Values) != 1 {
+					continue
+				}
+				composite, ok := valueSpec.Values[0].(*ast.CompositeLit)
+				if !ok {
+					panic(fmt.Sprintf("%s is not a slice literal", listName))
+				}
+				for _, elt := range composite.Elts {
+					entry, ok := stringLiteral(elt)
+					if !ok {
+						panic(fmt.Sprintf("%s has a non-string entry", listName))
+					}
+					paths = append(paths, versionedString{String: entry, GoVersionLang: goroot.GoVersionLang})
 				}
 			}
 		}
 	}
-	slices.SortFunc(runtimePkgPaths, versionedString.Compare)
-	runtimePkgPaths = slices.CompactFunc(runtimePkgPaths, versionedString.Equal)
+	slices.SortFunc(paths, versionedString.Compare)
+	return slices.CompactFunc(paths, versionedString.Equal)
+}
+
+func main() {
+	var goroots []versionedString
+	for _, goVersion := range goVersions {
+		goroots = append(goroots, cmdGo(goVersion, "env", "GOROOT"))
+	}
+
+	runtimePkgPaths := pkgSpecialListPaths(goroots, "runtimePkgs")
+
+	// objabiSpecialPkgPaths covers every list that cmd/internal/objabi resolves by
+	// package path. A path from a "-" prefixed entry is still looked up, since
+	// the prefix only unsets the property, so every named path belongs here.
+	var objabiSpecialPkgPaths []versionedString
+	for _, listName := range []string{
+		"runtimePkgs", "extraNoInstrumentPkgs", "noRaceFuncPkgs", "allowAsmABIPkgs",
+	} {
+		objabiSpecialPkgPaths = append(objabiSpecialPkgPaths, pkgSpecialListPaths(goroots, listName)...)
+	}
+	for i := range objabiSpecialPkgPaths {
+		objabiSpecialPkgPaths[i].String = strings.TrimPrefix(objabiSpecialPkgPaths[i].String, "-")
+	}
+	slices.SortFunc(objabiSpecialPkgPaths, versionedString.Compare)
+	objabiSpecialPkgPaths = slices.CompactFunc(objabiSpecialPkgPaths, versionedString.Equal)
 
 	// All packages that the runtime linknames to, except runtime and its dependencies.
 	// This resulting list is what we need to "go list" when obfuscating the runtime,
@@ -554,21 +669,17 @@ func main() {
 				}
 				path := m[1]
 				switch path {
-				case "main", "runtime/metrics_test":
+				case "main":
 					continue
 				}
-				runtimeAndLinknamed = append(runtimeAndLinknamed, versionedString{
-					String:        path,
-					GoVersionLang: goroot.GoVersionLang,
-				})
+				runtimeAndLinknamed = append(runtimeAndLinknamed, versionedString{String: path, GoVersionLang: goroot.GoVersionLang})
 			}
 		}
 	}
 	slices.SortFunc(runtimeAndLinknamed, versionedString.Compare)
 	runtimeAndLinknamed = slices.CompactFunc(runtimeAndLinknamed, versionedString.Equal)
 
-	compilerIntrinsicsIndexByPath := make(map[string]int)
-	var compilerIntrinsics []tmplIntrinsic
+	compilerIntrinsicsByPath := make(map[string][]versionedString)
 	for _, goroot := range goroots {
 		for line := range strings.SplitSeq(readFile(filepath.Join(
 			goroot.String, "src", "cmd", "compile", "internal", "ssagen", "intrinsics.go",
@@ -578,37 +689,22 @@ func main() {
 				continue
 			}
 			path, name := m[2], m[3]
-			vs := versionedString{
-				String:        name,
-				GoVersionLang: goroot.GoVersionLang,
-			}
-			if i, ok := compilerIntrinsicsIndexByPath[path]; !ok {
-				compilerIntrinsicsIndexByPath[path] = len(compilerIntrinsics)
-				compilerIntrinsics = append(compilerIntrinsics, tmplIntrinsic{
-					Path:  path,
-					Names: []versionedString{vs},
-				})
-			} else {
-				compilerIntrinsics[i].Names = append(compilerIntrinsics[i].Names, vs)
-			}
+			addSymbol(compilerIntrinsicsByPath, path, name, goroot)
 		}
+		addSimdIntrinsics(compilerIntrinsicsByPath, goroot)
 	}
-	slices.SortFunc(compilerIntrinsics, tmplIntrinsic.Compare)
-	compilerIntrinsics = slices.CompactFunc(compilerIntrinsics, tmplIntrinsic.Equal)
-	for path := range compilerIntrinsics {
-		intr := &compilerIntrinsics[path]
-		slices.SortFunc(intr.Names, versionedString.Compare)
-		intr.Names = slices.CompactFunc(intr.Names, versionedString.Equal)
-	}
+	compilerIntrinsics := groupedSymbols(compilerIntrinsicsByPath)
 	builtinSymbols := generateBuiltinSymbols(goroots)
 
 	var buf bytes.Buffer
 	if err := tmplTables.Execute(&buf, tmplData{
-		GoVersions:          goVersions,
-		RuntimePkgPaths:     runtimePkgPaths,
-		RuntimeAndLinknamed: runtimeAndLinknamed,
-		CompilerIntrinsics:  compilerIntrinsics,
-		BuiltinSymbols:      builtinSymbols,
+		GoVersions:             goVersions,
+		RuntimePkgPaths:        runtimePkgPaths,
+		ObjabiSpecialPkgPaths:  objabiSpecialPkgPaths,
+		RuntimeAndLinknamed:    runtimeAndLinknamed,
+		CompilerIntrinsics:     compilerIntrinsics,
+		CompilerNamedFunctions: compilerNamedFunctions(goroots),
+		BuiltinSymbols:         builtinSymbols,
 	}); err != nil {
 		panic(err)
 	}

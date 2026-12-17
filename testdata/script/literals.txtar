@@ -1,17 +1,30 @@
-exec garble -literals build
+# Dead-global reachability is covered by TestLiteralInitLargePackage.
+exec garble -literals build -ldflags=-dumpdep
+# Outgoing aliases keep eager initialization, even if otherwise unused.
+stderr 'deadLiteralGlobal1167'
+stderr 'deadLiteralImported1167'
 exec ./main$exe
 cmp stderr main.stderr
 
-binsubstr main$exe 'skip typed const' 'skip typed var' 'skip typed var assign' 'stringTypeField strType' 'stringType lambda func return' 'testMap2 key' 'testMap3 key' 'testMap1 value' 'testMap3 value' 'testMap1 new value' 'testMap3 new value' 'stringType func param' 'stringType return' 'skip untyped const' 'sz<min'
-! binsubstr main$exe 'garbleDecrypt' 'Lorem Ipsum' 'dolor sit amet' 'first assign' 'second assign' 'First Line' 'Second Line' 'secret map value' 'obfuscated with shadowed builtins' '1: literal in' 'an secret array' '2: literal in' 'a secret slice' 'to obfuscate' 'also obfuscate' 'stringTypeField String' 'testMap1 key' 'Obfuscate this block' 'also obfuscate this' 'oversize concat secret' 'parens!!'
-! binsubstr main$exe 'append variadic secret payload abcdefghijklmnopqrstuvwxyz' 'copy untyped secret abcdefghijklmnopqrstuvwxyz'
+binsubstr main$exe 'skip typed const' 'skip untyped const' 'sz<min'
+! binsubstr main$exe 'garbleDecrypt' 'Lorem Ipsum' 'dolor sit amet' 'first assign' 'second assign' 'First Line' 'Second Line' 'secret map value' 'obfuscated with shadowed builtins' '1: literal in' 'an secret array' '2: literal in' 'a secret slice' 'to obfuscate' 'also obfuscate' 'stringTypeField String' 'testMap1 key' 'Obfuscate this block' 'also obfuscate this' 'oversize concat secret' 'parens!!' 'skip typed var' 'skip typed var assign' 'stringTypeField strType' 'stringType lambda func return' 'testMap2 key' 'testMap3 key' 'testMap1 value' 'testMap3 value' 'testMap1 new value' 'testMap3 new value' 'stringType func param' 'stringType return' 'named case label secret'
+# A named string type with type arguments has to be decoded in every position,
+# like its non-generic sibling above.
+! binsubstr main$exe 'generic global secret' 'generic nested secret' 'generic return secret' 'generic param secret' 'generic field secret' 'generic map key secret' 'generic map value secret'
+! binsubstr main$exe 'initialized owner of linked string'
+! binsubstr main$exe 'append variadic secret payload abcdefghijklmnopqrstuvwxyz' 'copy untyped secret abcdefghijklmnopqrstuvwxyz' 'local option key' 'local option value'
+! binsubstr main$exe 'alias of string var secret' 'alias of string slice secret' 'alias of string map key secret' 'alias of string field secret' 'alias of string return secret' 'alias of string arg secret' 'alias of string conversion secret'
+! binsubstr main$exe 'elemuint8slice' 'elemaliasslice' 'elemuint8array' 'elemaliasarray'
+! binsubstr main$exe 'namedcomposite' 'aliascomposite' 'namedarrayse' 'pointercompo' 'fieldcomposit' 'fieldarrayse'
+! binsubstr main$exe 'typeparam local secret' 'typeparam return secret' 'typeparam concat secret' 'typeparam arg secret' 'typeparam field secret' 'typeparam slice secret' 'typeparam map key secret' 'typeparam map value secret' 'typeparam append secret' 'typeparam array secret' 'typeparam closure secret' 'typeparam method local secret' 'typeparam case secret'
+! binsubstr main$exe 'TPARRAYBYTEMARKER0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012'
 
 [short] stop # checking that the build is reproducible is slow
 
 # Also check that the binary is reproducible.
 cp main$exe main_old$exe
 rm main$exe
-exec garble -literals build
+exec garble -literals build -ldflags=-dumpdep
 bincmp main$exe main_old$exe
 
 # Check that the program works as expected without garble.
@@ -19,6 +32,14 @@ go build
 exec ./main$exe
 cmp stderr main.stderr
 binsubstr main$exe 'Lorem Ipsum' 'dolor sit amet' 'second assign' 'First Line' 'Second Line' 'secret map value' 'obfuscated with shadowed builtins' '1: literal in' 'an secret array' '2: literal in' 'a secret slice' 'to obfuscate' 'also obfuscate' 'stringTypeField String' 'testMap1 key' 'Obfuscate this block' 'also obfuscate this' 'oversize concat secret'
+# The plain build proves these markers are materialized at all, so the negative
+# assertions above cannot pass for a literal the compiler never emits.
+binsubstr main$exe 'named case label secret' 'generic global secret' 'generic nested secret' 'generic return secret' 'generic param secret' 'generic field secret' 'generic map key secret' 'generic map value secret'
+binsubstr main$exe 'alias of string var secret' 'alias of string slice secret' 'alias of string map key secret' 'alias of string field secret' 'alias of string return secret' 'alias of string arg secret' 'alias of string conversion secret'
+binsubstr main$exe 'elemuint8slice' 'elemaliasslice' 'elemuint8array' 'elemaliasarray' 'elemconvuint8' 'elemconvalias' 'elemconvdefined'
+binsubstr main$exe 'namedcomposite' 'aliascomposite' 'namedarrayse' 'pointercompo' 'fieldcomposit' 'fieldarrayse'
+binsubstr main$exe 'typeparam local secret' 'typeparam return secret' 'typeparam concat secret' 'typeparam arg secret' 'typeparam field secret' 'typeparam slice secret' 'typeparam map key secret' 'typeparam map value secret' 'typeparam append secret' 'typeparam array secret' 'typeparam closure secret' 'typeparam method local secret' 'typeparam case secret'
+binsubstr main$exe 'TPARRAYBYTEMARKER0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012'
 
 # Generate and write random literals into a separate file.
 # Huge literals must use the bounded-AST decoder instead of per-byte expressions.
@@ -29,20 +50,258 @@ go build
 binsubstr main$exe 'garble_unique_string'
 
 # ensure we don't find the extra literals in an obfuscated build
-exec garble -literals build
+# A plugin can later refer to globals absent from the executable's live graph.
+exec garble -literals build -tags=literalplugin -ldflags=-dumpdep
+[linux] [cgo] stderr 'deadLiteralGlobal1167'
+[linux] [cgo] stderr 'deadLiteralImported1167'
 exec ./main$exe
 cmp stderr main.stderr
 ! binsubstr main$exe 'garble_unique_string'
+
+# Darwin arm64 uses compiler -shared for normal PIC executables, not just libraries.
+# The other build modes are covered by TestLiteralInitBuildModeCacheIdentity.
+cd pic
+env GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=
+exec garble -literals -seed=AAAAAAAAAAA -debugdir=debug build -ldflags=-dumpdep -o out
+literal-inits debug/garbled/test/main/pic/main.go stderr weak
+literal-inits debug/garbled/test/main/pic/dep/dep.go stderr weak
+env GOFLAGS=-buildmode=c-archive
+exec garble -literals -seed=AAAAAAAAAAA -debugdir=debug build -ldflags=-dumpdep -o out
+literal-inits debug/garbled/test/main/pic/main.go stderr strong
+literal-inits debug/garbled/test/main/pic/dep/dep.go stderr strong
+# Override GOFLAGS and reuse the same dependency/cache after a library build.
+exec garble -literals -seed=AAAAAAAAAAA -debugdir=debug build -buildmode=pie -ldflags=-dumpdep -o out
+literal-inits debug/garbled/test/main/pic/main.go stderr weak
+literal-inits debug/garbled/test/main/pic/dep/dep.go stderr weak
+
+-- reflect_error.go --
+package main
+
+import (
+	"reflect"
+	"runtime"
+)
+
+func init() {
+	want := runtime.FuncForPC(reflect.ValueOf(reflect.Value.Bool).Pointer()).Name()
+	defer func() {
+		value, ok := recover().(*reflect.ValueError)
+		if !ok || value.Method != want {
+			panic("lost reflected Value method identity")
+		}
+	}()
+	reflect.ValueOf(1).Bool()
+}
+
+-- pic/main.go --
+package main
+
+import "test/main/pic/dep"
+
+var Live = "live main global string"
+var Dead = "dead main global string"
+
+func main() { println(Live, dep.Live) }
+
+-- pic/dep/dep.go --
+package dep
+
+var Live = "live imported global string"
+var Dead = "dead imported global string"
+
+-- a/p.go --
+package a
+
+import _ "unsafe"
+
+//go:linkname Value sharedAliasReview
+var Value string
+
+//go:linkname Aggregate sharedAggregateReview
+var Aggregate [2]string
+
+-- b/p.go --
+package b
+
+import _ "unsafe"
+
+//go:linkname Value sharedAliasReview
+var Value = "initialized owner of linked string"
+
+//go:linkname Aggregate sharedAggregateReview
+var Aggregate = [2]string{1: "initialized owner of linked aggregate"}
+
+-- plugin.go --
+//go:build literalplugin && linux && cgo
+
+package main
+
+import _ "plugin"
+
+-- global_init.go --
+package main
+
+import (
+	"test/main/a"
+	_ "test/main/b"
+	"test/main/global_ref"
+	"test/main/opt"
+)
+
+var interfaceOption = opt.Param("local option key", "local option value")
+var unusedInterfaceOption = opt.Param("unused local option key", "unused local option value")
+
+var initEvents int
+
+type aggregateRecord struct {
+	Text   string
+	Count  int
+	Nested [2]string
+}
+
+var aggregate = aggregateRecord{Text: "an eagerly initialized aggregate", Count: 3, Nested: [2]string{1: "a nested aggregate string"}}
+var aggregateAddress = &aggregate
+var aggregateArray = [...]aggregateRecord{{"an array aggregate string", 4, [2]string{"nested array string", "short"}}}
+var deadAggregate = [2]string{"a dead array aggregate string", "another dead array string"}
+var deadRecord = aggregateRecord{Text: "a dead struct aggregate string"}
+var aggregateEffect = aggregateRecord{Text: literalGlobalFactory()}
+var literalMap = map[string]rune{"an eagerly initialized map key": 'x'}
+var literalMapAddress = &literalMap
+var deadLiteralMap = map[string]rune{"a dead constant map key": 'y'}
+var mapScheduled = observeMap()
+var unusedMapEffect = map[string]string{"an unused map with side effects": literalGlobalFactory()}
+var addressed = "an addressable initialized literal"
+var addressBeforeUse = &addressed
+var scheduled = observeScheduled()
+var dependency = "initialized before its dependent"
+var userFactory = literalGlobalFactory()
+var unusedEffect = literalGlobalFactory()
+var mixedConstant, mixedEffect = "a mixed constant initializer", literalGlobalFactory()
+var _ = literalGlobalFactory()
+
+// A decoder root declared after this variable would defer its initializer
+// behind the reader below, which would then observe an unwritten slice.
+var orderLog []string
+var orderFirst = recordOrder("first initializer literal payload")
+var orderSecond = len(orderLog) == 1
+
+func recordOrder(v string) string {
+	orderLog = append(orderLog, v)
+	return v
+}
+
+func observeScheduled() string {
+	if dependency != "initialized before its dependent" {
+		panic("literal dependency scheduling changed")
+	}
+	initEvents++
+	return dependency
+}
+
+func observeMap() bool {
+	if literalMap["an eagerly initialized map key"] != 'x' {
+		panic("map initialization dependency changed")
+	}
+	return true
+}
+
+func literalGlobalFactory() string {
+	initEvents++
+	return "side effects in a user literal factory"
+}
+
+func init() {
+	if opt.Value(interfaceOption, "local option key") != "local option value" || opt.Value(opt.AccessTypeOnline, "access_type") != "online" {
+		panic("interface constructor initialization changed")
+	}
+	// Sibling aliases must keep the initialized owner's eager init alive.
+	if a.Value != "initialized owner of linked string" || a.Aggregate[1] != "initialized owner of linked aggregate" {
+		panic("linknamed initializer removed")
+	}
+	if aggregateAddress != &aggregate || aggregate.Text != "an eagerly initialized aggregate" || aggregate.Nested[1] != "a nested aggregate string" || aggregate.Count != 3 || aggregateArray[0].Count != 4 || aggregateArray[0].Text != "an array aggregate string" {
+		panic("aggregate address or eager initialization changed")
+	}
+	aggregateAddress.Nested[1] = "mutated aggregate field"
+	if aggregate.Nested[1] != "mutated aggregate field" || aggregateEffect.Text != userFactory {
+		panic("aggregate mutation or side effects changed")
+	}
+	if initEvents != 7 || scheduled != dependency || mixedConstant != "a mixed constant initializer" || mixedEffect != userFactory {
+		panic("literal initializer side effects changed")
+	}
+	if !orderSecond || orderFirst != "first initializer literal payload" || len(orderLog) != 1 {
+		panic("literal initializer order changed")
+	}
+	if !mapScheduled || literalMapAddress != &literalMap || (*literalMapAddress)["an eagerly initialized map key"] != 'x' {
+		panic("map address or eager initialization changed")
+	}
+	literalMap["an eagerly initialized map key"] = 'z'
+	if (*literalMapAddress)["an eagerly initialized map key"] != 'z' {
+		panic("map mutation changed")
+	}
+	if addressBeforeUse != &addressed || *addressBeforeUse != "an addressable initialized literal" {
+		panic("literal global address or eager value changed")
+	}
+	*addressBeforeUse = "mutated after initialization"
+	if addressed != "mutated after initialization" {
+		panic("literal global mutation changed")
+	}
+	global_ref.Check()
+}
+
+-- opt/opt.go --
+package opt
+
+type Option interface {
+	setValue(map[string]string)
+}
+
+type setParam struct{ key, value string }
+
+func (p setParam) setValue(m map[string]string) { m[p.key] = p.value }
+
+func Param(key, value string) Option { return setParam{key, value} }
+
+var AccessTypeOnline Option = Param("access_type", "online")
+var unusedOption = Param("unused option key", "unused option value")
+
+func Value(option Option, key string) string {
+	m := make(map[string]string)
+	option.setValue(m)
+	return m[key]
+}
+
+-- global_ref/ref.go --
+package global_ref
+
+import (
+	_ "test/main/imp_var"
+	_ "unsafe"
+)
+
+//go:linkname linkedLiteral test/main/imp_var.LinknameGlobal
+var linkedLiteral string
+
+func Check() {
+	if linkedLiteral != "a global referenced only by linkname" {
+		panic("linknamed literal initializer removed")
+	}
+	linkedLiteral = "mutation through linkname"
+	if linkedLiteral != "mutation through linkname" {
+		panic("linknamed literal mutation changed")
+	}
+}
 
 -- go.mod --
 module test/main
 
 go 1.23
+
 -- main.go --
 package main
 
 import (
 	_ "runtime/debug"
+	_ "unsafe"
 
 	"test/main/imp"
 	. "test/main/imp_const"
@@ -51,6 +310,9 @@ import (
 	. "test/main/imp_type"
 	. "test/main/imp_var"
 )
+
+//go:linkname deadLiteralGlobal deadLiteralGlobal1167
+var deadLiteralGlobal = "a dead constant string global must not retain its decoder"
 
 type structTest struct {
 	field        string
@@ -88,11 +350,211 @@ var array [arrayLen]byte
 
 type typeAlias [arrayLen]byte
 
+type byteSliceAlias = []byte
+
+type namedByteArray [12]byte
+
 type namedByteSlice []byte
 type namedRuneSlice []rune
 
+// A defined rune element type keeps a string conversion legal; the conversion
+// must decode to the same runes with plain Go's exact capacity.
+type definedRuneElem rune
+type definedRuneElemSlice []definedRuneElem
+
+type namedStringType string
+
+// A named string conversion still yields a constant, so the positions which
+// need one must keep compiling: a const declaration, and the operand of len in
+// an array length, cannot take a decoder call.
+const namedConstOperand namedStringType = "named const operand secret"
+
+var namedConstLength [len(namedStringType("named array length secret"))]byte
+
+// The switch tag is a runtime value, so the compiler has to materialize the
+// case label and the binary shows whether it was decoded.
+var namedCaseValues = []namedStringType{"named case label secret"}
+
+func namedCaseLabel(i int) bool {
+	switch namedCaseValues[i] {
+	case "named case label secret":
+		return true
+	}
+	return false
+}
+
+// A named string type can take type arguments. A constant of an instantiation is
+// the same literal with a conversion around it, so every one of these positions
+// has to be decoded like the non-generic ones above; the conversion has to name
+// the type together with its arguments.
+type genericStringType[T ~string] string
+
+type genericStringHolder struct{ Field genericStringType[string] }
+
+var genericStringGlobal genericStringType[string] = "generic global secret"
+
+// The argument is itself an instantiation, so the spelled type needs a nested
+// argument list.
+var genericStringNested genericStringType[genericStringType[string]] = "generic nested secret"
+
+func genericStringReturn() genericStringType[string] { return "generic return secret" }
+
+func genericStringParam[S ~string]() genericStringType[S] { return "generic param secret" }
+
+func genericStringCheck() {
+	holder := genericStringHolder{Field: "generic field secret"}
+	values := map[genericStringType[string]]string{"generic map key secret": "generic map value secret"}
+	if string(genericStringGlobal) != "generic global secret" ||
+		string(genericStringNested) != "generic nested secret" ||
+		string(genericStringReturn()) != "generic return secret" ||
+		string(genericStringParam[string]()) != "generic param secret" ||
+		string(holder.Field) != "generic field secret" {
+		panic("generic named string literal changed")
+	}
+	if values["generic map key secret"] != "generic map value secret" {
+		panic("generic named string map literal changed")
+	}
+	// Printing keeps these three values, which plain Go folds away, in the
+	// binary, so the negative assertion cannot pass for an absent literal.
+	println(string(genericStringReturn()), string(genericStringParam[string]()), string(holder.Field))
+}
+
+// An alias of the predeclared string type records a *types.Alias rather than
+// the string type itself, so a rewrite that compares only against
+// types.Typ[types.String] leaves every position naming the alias in plaintext,
+// while the defined named type above and plain strings are decoded.
+type stringAliasType = string
+type aliasOfAliasType = stringAliasType
+
+var aliasOfStringVar stringAliasType = "alias of string var secret"
+var aliasOfStringSlice = []aliasOfAliasType{"alias of string slice secret"}
+var aliasOfStringMap = map[stringAliasType]string{"alias of string map key secret": "alias of string map value secret"}
+var aliasOfStringField = struct{ f stringAliasType }{f: "alias of string field secret"}
+
+func aliasOfStringRet() stringAliasType { return "alias of string return secret" }
+func aliasOfStringParam(s stringAliasType) string {
+	return s
+}
+func aliasOfStringConv() string { return stringAliasType("alias of string conversion secret") }
+
+func aliasOfStringCheck() {
+	println(aliasOfStringVar)
+	println(aliasOfStringSlice[0])
+	println(aliasOfStringMap["alias of string map key secret"])
+	println(aliasOfStringField.f)
+	println(aliasOfStringRet())
+	println(aliasOfStringParam("alias of string arg secret"))
+	println(aliasOfStringConv())
+}
+
+// A constant in a generic body is typed by the type parameter itself, so the
+// decoded value has to be converted back to it. The method receiver declares
+// its own parameter, and the switch tag is a runtime value so the case label
+// cannot be folded away.
+type typeParamField[T ~string] struct{ F T }
+
+type typeParamRecv[T ~string] struct{}
+
+func (typeParamRecv[T]) local() T {
+	var s T = "typeparam method local secret"
+	return s
+}
+
+func typeParamLocal[T ~string]() T {
+	var s T = "typeparam local secret"
+	return s
+}
+
+func typeParamRet[T ~string]() T { return "typeparam return secret" }
+
+func typeParamConcat[T ~string](x T) T { return x + "typeparam concat secret" }
+
+func typeParamIdent[T ~string](x T) T { return x }
+
+func typeParamArg[T ~string]() T { return typeParamIdent[T]("typeparam arg secret") }
+
+func typeParamFieldGet[T ~string]() T { return typeParamField[T]{F: "typeparam field secret"}.F }
+
+func typeParamSlice[T ~string]() T { return []T{"typeparam slice secret"}[0] }
+
+func typeParamMapKey[T ~string]() T {
+	m := map[T]int{"typeparam map key secret": 1}
+	for k := range m {
+		return k
+	}
+	return ""
+}
+
+func typeParamMapVal[T ~string]() T { return map[int]T{1: "typeparam map value secret"}[1] }
+
+func typeParamAppend[T ~string](x T) []T { return append([]T{x}, "typeparam append secret") }
+
+func typeParamArray[T ~string]() [1]T { return [1]T{"typeparam array secret"} }
+
+func typeParamClosure[T ~string]() T {
+	f := func() T { return "typeparam closure secret" }
+	return f()
+}
+
+func typeParamCase[T ~string](x T) bool {
+	switch x {
+	case "typeparam case secret":
+		return true
+	}
+	return false
+}
+
+func typeParamCheck() {
+	println(typeParamLocal[string]())
+	println(typeParamRet[string]())
+	println(typeParamConcat("x"))
+	println(typeParamArg[string]())
+	println(typeParamFieldGet[string]())
+	println(typeParamSlice[string]())
+	println(typeParamMapKey[string]())
+	println(typeParamMapVal[string]())
+	println(typeParamAppend("x")[1])
+	println(typeParamArray[string]()[0])
+	println(typeParamClosure[string]())
+	println(typeParamRecv[string]{}.local())
+	println(typeParamCase(string(namedByteSlice("typeparam case secret"))))
+}
+
 var namedPayload = namedByteSlice("a named literal payload large enough to trigger decoding, including \x00 and \xff")
 var namedRunes = namedRuneSlice("é界ΩabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+var definedRuneElemConv = definedRuneElemSlice("é界Ωruneelemconv")
+
+// An element type of a byte literal may be spelled as uint8 or through an alias
+// of byte. Both name the same type the compiler uses for []byte, so these are the
+// same literals as their []byte spelling and must be decoded the same way.
+type byteAliasElem = byte
+type byteDefinedElem byte
+
+var (
+	uint8ElemSlice  = []uint8{'e', 'l', 'e', 'm', 'u', 'i', 'n', 't', '8', 's', 'l', 'i', 'c', 'e'}
+	aliasElemSlice  = []byteAliasElem{'e', 'l', 'e', 'm', 'a', 'l', 'i', 'a', 's', 's', 'l', 'i', 'c', 'e'}
+	uint8ElemArray  = [14]uint8{'e', 'l', 'e', 'm', 'u', 'i', 'n', 't', '8', 'a', 'r', 'r', 'a', 'y'}
+	aliasElemArray  = [14]byteAliasElem{'e', 'l', 'e', 'm', 'a', 'l', 'i', 'a', 's', 'a', 'r', 'r', 'a', 'y'}
+	uint8ElemConv   = []uint8("elemconvuint8")
+	aliasElemConv   = []byteAliasElem("elemconvalias")
+	definedElemConv = []byteDefinedElem("elemconvdefined")
+)
+// A composite literal of a defined type or of an alias of []byte holds the same
+// bytes as the unnamed spelling, so both spellings have to be decoded.
+var namedByteComposite = namedByteSlice{'n', 'a', 'm', 'e', 'd', 'c', 'o', 'm', 'p', 'o', 's', 'i', 't', 'e'}
+var aliasByteComposite = byteSliceAlias{'a', 'l', 'i', 'a', 's', 'c', 'o', 'm', 'p', 'o', 's', 'i', 't', 'e'}
+var namedArrayComposite = namedByteArray{'n', 'a', 'm', 'e', 'd', 'a', 'r', 'r', 'a', 'y', 's', 'e'}
+var namedBytePointer = &namedByteSlice{'p', 'o', 'i', 'n', 't', 'e', 'r', 'c', 'o', 'm', 'p', 'o'}
+
+type byteCompositeHolder struct {
+	slice namedByteSlice
+	array namedByteArray
+}
+
+var byteCompositeFields = byteCompositeHolder{
+	slice: namedByteSlice{'f', 'i', 'e', 'l', 'd', 'c', 'o', 'm', 'p', 'o', 's', 'i', 't'},
+	array: namedByteArray{'f', 'i', 'e', 'l', 'd', 'a', 'r', 'r', 'a', 'y', 's', 'e'},
+}
 
 // Strings which are only used inside constant expressions must be left alone;
 // rewriting them into decoder calls would stop the constants from compiling.
@@ -110,7 +572,93 @@ var constArrayCap [cap(&[8]byte{1, 2, 3, 4, 5, 6, 7, 8})]byte
 const padding512 = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 const padding2048 = padding512 + padding512 + padding512 + padding512
 
+// A composite literal written with a type parameter whose type set is exactly
+// one byte slice or byte array kept every byte in plaintext: go/types records
+// the parameter, and neither the slice nor the array arm matched it. The
+// decoder returns []byte or [N]byte, which is not assignable to a parameter, so
+// the rewrite converts it back.
+//
+// Only the array form is observable in the binary: a slice composite of this
+// length is stored with immediate writes, while returning a 128-byte array
+// value keeps the bytes in static data.
+type typeParamByte byte
+
+func typeParamArrayLiteral[S ~[128]byte]() S {
+	return S{
+		'T', 'P', 'A', 'R', 'R', 'A', 'Y', 'B',
+		'Y', 'T', 'E', 'M', 'A', 'R', 'K', 'E',
+		'R', '0', '1', '2', '3', '4', '5', '6',
+		'7', '8', '9', 'A', 'B', 'C', 'D', 'E',
+		'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+		'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U',
+		'V', 'W', 'X', 'Y', 'Z', '0', '1', '2',
+		'3', '4', '5', '6', '7', '8', '9', 'A',
+		'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I',
+		'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q',
+		'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y',
+		'Z', '0', '1', '2', '3', '4', '5', '6',
+		'7', '8', '9', 'A', 'B', 'C', 'D', 'E',
+		'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+		'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U',
+		'V', 'W', 'X', 'Y', 'Z', '0', '1', '2',
+	}
+}
+
+func typeParamSliceLiteral[S ~[]byte]() S {
+	return S{
+		'T', 'P', 'S', 'L', 'I', 'C', 'E', 'B',
+		'Y', 'T', 'E', 'L', 'I', 'T', 'E', 'R',
+		'A', 'L', 'M', 'A', 'R', 'K',
+	}
+}
+
+// The pointer form has no addressable value once the literal becomes a call.
+func typeParamPointerLiteral[S ~[]byte]() *S {
+	return &S{
+		'T', 'P', 'P', 'O', 'I', 'N', 'T', 'E',
+		'R', 'B', 'Y', 'T', 'E', 'L', 'I', 'T',
+		'E', 'R', 'A', 'L', 'M', 'R', 'K',
+	}
+}
+
+// The decoder returns []byte, which is not convertible to a rune slice or to a
+// slice of a defined byte type, so these keep the form they were written in.
+func typeParamRuneLiteral[S ~[]rune]() S {
+	return S{'r', 'u', 'n', 'e', 'l', 'i', 't', 'e'}
+}
+
+// A decoded constant keeps the rune count as its capacity, as plain Go does
+// for the constant conversion this function performs.
+func typeParamRuneConv[S ~[]rune]() S {
+	return S("héllo wörld ünïcode")
+}
+
+func typeParamDefinedByteLiteral[S ~[]typeParamByte]() S {
+	return S{1, 2, 3, 4, 5, 6, 7, 8}
+}
+
 func main() {
+	arrayLiteral := typeParamArrayLiteral[[128]byte]()
+	if string(arrayLiteral[:]) != "TPARRAYBYTEMARKER0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012" {
+		panic("type parameter byte array literal changed")
+	}
+	sliceLiteral := typeParamSliceLiteral[[]byte]()
+	if len(sliceLiteral) != cap(sliceLiteral) || string(sliceLiteral) != "TPSLICEBYTELITERALMARK" {
+		panic("type parameter byte slice literal changed")
+	}
+	pointerLiteral := typeParamPointerLiteral[[]byte]()
+	if len(*pointerLiteral) != cap(*pointerLiteral) || string(*pointerLiteral) != "TPPOINTERBYTELITERALMRK" {
+		panic("type parameter byte slice pointer literal changed")
+	}
+	if got := typeParamRuneLiteral[[]rune](); len(got) != 8 || got[0] != 'r' {
+		panic("type parameter rune slice literal changed")
+	}
+	if got := typeParamRuneConv[[]rune](); len(got) != cap(got) || got[0] != 'h' || got[len(got)-1] != 'e' {
+		panic("type parameter rune slice conversion changed")
+	}
+	if got := typeParamDefinedByteLiteral[[]typeParamByte](); len(got) != 8 || byte(got[7]) != 8 {
+		panic("type parameter defined byte literal changed")
+	}
 	checkRepeatedLiterals()
 	checkAppendString()
 	checkCopyString()
@@ -120,6 +668,43 @@ func main() {
 	}
 	if len(namedRunes) != cap(namedRunes) || namedRunes[0] != 'é' || namedRunes[len(namedRunes)-1] != '9' {
 		panic("named rune slice literal changed")
+	}
+	if len(definedRuneElemConv) != cap(definedRuneElemConv) || definedRuneElemConv[0] != 'é' || definedRuneElemConv[len(definedRuneElemConv)-1] != 'v' {
+		panic("defined rune element slice conversion changed")
+	}
+	// The same literals spelled with uint8 or through an alias of byte as their
+	// element type must decode to the same value with the same capacity.
+	if len(uint8ElemSlice) != 14 || cap(uint8ElemSlice) != 14 || string(uint8ElemSlice) != "elemuint8slice" {
+		panic("uint8 spelled byte slice literal changed")
+	}
+	if len(aliasElemSlice) != 14 || cap(aliasElemSlice) != 14 || string(aliasElemSlice) != "elemaliasslice" {
+		panic("alias spelled byte slice literal changed")
+	}
+	if string(uint8ElemArray[:]) != "elemuint8array" || string(aliasElemArray[:]) != "elemaliasarray" {
+		panic("spelled byte array literal changed")
+	}
+	// A constant string converted to a slice whose element type is a byte type
+	// keeps len == cap, as it does under plain Go, whatever the element spelling.
+	if len(uint8ElemConv) != cap(uint8ElemConv) || string(uint8ElemConv) != "elemconvuint8" {
+		panic("uint8 spelled byte slice conversion changed")
+	}
+	if len(aliasElemConv) != cap(aliasElemConv) || string(aliasElemConv) != "elemconvalias" {
+		panic("alias spelled byte slice conversion changed")
+	}
+	if len(definedElemConv) != cap(definedElemConv) || string(definedElemConv) != "elemconvdefined" {
+		panic("defined byte slice conversion changed")
+	}
+	if string(namedByteComposite) != "namedcomposite" || len(namedByteComposite) != cap(namedByteComposite) {
+		panic("named byte composite literal changed")
+	}
+	if string(aliasByteComposite) != "aliascomposite" || len(aliasByteComposite) != cap(aliasByteComposite) {
+		panic("alias byte composite literal changed")
+	}
+	if string(namedArrayComposite[:]) != "namedarrayse" || string((*namedBytePointer)[:]) != "pointercompo" {
+		panic("named byte array or address-of composite literal changed")
+	}
+	if string(byteCompositeFields.slice) != "fieldcomposit" || string(byteCompositeFields.array[:]) != "fieldarrayse" {
+		panic("named byte composite literal in a struct field changed")
 	}
 	empty := ""
 	tooSmall := "sz<min"
@@ -166,6 +751,12 @@ func main() {
 	shadowTest()
 	dotImportTest()
 	multipleTimeImportTest()
+	if !namedCaseLabel(0) {
+		println("unreachable")
+	}
+	aliasOfStringCheck()
+	genericStringCheck()
+	typeParamCheck()
 
 	strArray := [2]string{"1: literal in", "an secret array"}
 	println(strArray[0], strArray[1])
@@ -359,7 +950,7 @@ func byteTest() {
 	// Parentheses used to leave the invalid &(decoder()) behind.
 	func(s *[]byte) {
 		print(string(*s))
-	}(&(([]byte{112, 97, 114, 101, 110, 115, '!', '!'})))
+	}(&([]byte{112, 97, 114, 101, 110, 115, '!', '!'}))
 	println()
 
 	// A composite literal which we leave alone must keep its parentheses,
@@ -475,7 +1066,13 @@ func DotImportedFunc() string {
 -- imp_var/imported.go --
 package imp_var
 
+import _ "unsafe"
+
+//go:linkname deadImported deadLiteralImported1167
+var deadImported = "a dead literal in a cached imported package"
+
 var DotImportedVar = "str from dot imported var"
+var LinknameGlobal = "a global referenced only by linkname"
 
 -- imp_type/imported.go --
 package imp_type
@@ -643,5 +1240,26 @@ str from dot imported func
 str from dot imported var
 str as dot imported type
 string in dot imported struct
+alias of string var secret
+alias of string slice secret
+alias of string map value secret
+alias of string field secret
+alias of string return secret
+alias of string arg secret
+alias of string conversion secret
+generic return secret generic param secret generic field secret
+typeparam local secret
+typeparam return secret
+xtypeparam concat secret
+typeparam arg secret
+typeparam field secret
+typeparam slice secret
+typeparam map key secret
+typeparam map value secret
+typeparam append secret
+typeparam array secret
+typeparam closure secret
+typeparam method local secret
+true
 1: literal in an secret array
 2: literal in a secret slice

@@ -165,6 +165,7 @@ func addJunkBlocks(ssaFunc *ssa.Function, count int, obfRand *mathrand.Rand) {
 		}
 		setBlockParent(fakeBlock, ssaFunc)
 		targetBlock.Succs[succsIdx] = fakeBlock
+		replacePred(succs, targetBlock, fakeBlock)
 
 		ssaFunc.Blocks = append(ssaFunc.Blocks, fakeBlock)
 		candidates = append(candidates, fakeBlock)
@@ -182,11 +183,23 @@ func applySplitting(ssaFunc *ssa.Function, obfRand *mathrand.Rand) bool {
 	}
 
 	const minInstrCount = 1 + 1 // 1 exit instruction + 1 any instruction
-	if targetBlock == nil || len(targetBlock.Instrs) <= minInstrCount {
+	// Phis must stay in the block they start in: their edges are indexed by the
+	// predecessor list of that block, so moving some of them into the new block
+	// would leave edges for predecessors the new block does not have.
+	phiCount := 0
+	if targetBlock != nil {
+		for _, instr := range targetBlock.Instrs {
+			if _, ok := instr.(*ssa.Phi); !ok {
+				break
+			}
+			phiCount++
+		}
+	}
+	if targetBlock == nil || len(targetBlock.Instrs)-phiCount <= minInstrCount {
 		return false
 	}
 
-	splitIdx := 1 + obfRand.Intn(len(targetBlock.Instrs)-2)
+	splitIdx := phiCount + 1 + obfRand.Intn(len(targetBlock.Instrs)-phiCount-2)
 
 	firstPart := make([]ssa.Instruction, splitIdx+1)
 	copy(firstPart, targetBlock.Instrs)
@@ -297,10 +310,25 @@ func addTrashBlockMarkers(ssaFunc *ssa.Function, count int, obfRand *mathrand.Ra
 		setBlockParent(trashBlockDispatch, ssaFunc)
 		targetBlock.Succs[succsIdx] = trashBlockDispatch
 
+		replacePred(succs, targetBlock, trashBlockDispatch)
+
 		trashBlock.Preds = []*ssa.BasicBlock{trashBlockDispatch, trashBlock}
 		trashBlock.Succs = []*ssa.BasicBlock{trashBlock}
 
 		ssaFunc.Blocks = append(ssaFunc.Blocks, trashBlockDispatch, trashBlock)
+	}
+}
+
+// replacePred records that block is now reached through newPred instead of
+// oldPred. ssa2ast emits phi assignments at the end of each block in Preds, so a
+// stale oldPred entry breaks once applySplitting moves the values used by the phi
+// into a new block.
+func replacePred(block, oldPred, newPred *ssa.BasicBlock) {
+	for i, pred := range block.Preds {
+		if pred == oldPred {
+			block.Preds[i] = newPred
+			return
+		}
 	}
 }
 

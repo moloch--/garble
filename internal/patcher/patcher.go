@@ -27,8 +27,14 @@ import (
 )
 
 const (
-	PkgPathMapEnv = "GARBLE_PKGPATH_MAP"
-	SymbolMapEnv  = "GARBLE_SYMBOL_MAP"
+	// PkgPathMapEnv and SymbolMapEnv name the files holding the package-path
+	// and symbol maps of the build. The maps are user-sized payload, so they
+	// cannot travel in the environment itself: one complete map exceeds the
+	// per-string limit of execve once -wordlist makes the generated names long.
+	PkgPathMapEnv   = "GARBLE_PKGPATH_MAP_FILE"
+	SymbolMapEnv    = "GARBLE_SYMBOL_MAP_FILE"
+	LiteralInitsEnv = "GARBLE_LITERAL_INITS_FILE"
+	MethodMapEnv    = "GARBLE_METHOD_MAP"
 
 	MagicValueEnv  = "GARBLE_LINK_MAGIC"
 	TinyEnv        = "GARBLE_LINK_TINY"
@@ -37,14 +43,16 @@ const (
 	GoSrcEnv = "GARBLE_GO_SRC"
 
 	// Bump when tool patch/build semantics change to invalidate cached binaries.
-	toolchainBuildVersion = "v5"
+	toolchainBuildVersion = "v6"
 )
 
 // Files that we may need to overlay from the modified source while building
 // cmd/compile and cmd/asm.
 var compilerOverlayFiles = []string{
+	"cmd/compile/internal/staticinit/sched.go",
 	"cmd/compile/internal/ssagen/intrinsics.go",
 	"cmd/compile/internal/ssagen/ssa.go",
+	"cmd/compile/internal/ssagen/abi.go",
 	"cmd/compile/internal/ssa/rewrite.go",
 	"cmd/compile/internal/ssa/writebarrier.go",
 	"cmd/compile/internal/ssa/pair.go",
@@ -54,23 +62,33 @@ var compilerOverlayFiles = []string{
 	"cmd/compile/internal/types2/sizes.go",
 	"cmd/compile/internal/ir/abi.go",
 	"cmd/compile/internal/ir/func.go",
+	"cmd/compile/internal/ir/expr.go",
 	"cmd/compile/internal/base/flag.go",
 	"cmd/compile/internal/base/garble.go",
+	"cmd/compile/internal/base/link.go",
+	"cmd/compile/internal/bloop/bloop.go",
 	"cmd/compile/internal/escape/call.go",
 	"cmd/compile/internal/inline/inl.go",
+	"cmd/compile/internal/liveness/plive.go",
 	"cmd/compile/internal/walk/expr.go",
 	"cmd/compile/internal/noder/helpers.go",
 	"cmd/compile/internal/noder/reader.go",
+	"cmd/compile/internal/noder/writer.go",
+	"cmd/compile/internal/staticdata/embed.go",
+	"cmd/compile/internal/pkginit/initAsanGlobals.go",
+	"cmd/compile/internal/coverage/cover.go",
 	"cmd/compile/internal/ssagen/nowb.go",
 	"cmd/compile/internal/typecheck/syms.go",
 	"cmd/compile/internal/reflectdata/reflect.go",
 	"cmd/internal/obj/plist.go",
+	"cmd/internal/obj/fips140.go",
 	"cmd/internal/obj/x86/asm6.go",
 	"cmd/internal/obj/x86/obj6.go",
 	"cmd/internal/obj/x86/seh.go",
 	"cmd/internal/obj/ppc64/obj9.go",
 	"cmd/internal/obj/wasm/wasmobj.go",
 	"cmd/internal/objabi/garble.go",
+	"cmd/internal/objabi/garble_methods.go",
 	"cmd/internal/objabi/funcid.go",
 	"cmd/internal/objabi/pkgspecial.go",
 }
@@ -85,6 +103,8 @@ var linkerOverlayFiles = []string{
 	"cmd/link/internal/ld/lib.go",
 	"cmd/link/internal/ld/symtab.go",
 	"cmd/link/internal/ld/data.go",
+	"cmd/link/internal/ld/garble_reflect.go",
+	"cmd/link/internal/ld/link.go",
 	"cmd/link/internal/ld/main.go",
 	"cmd/link/internal/ld/inittask.go",
 	"cmd/link/internal/ld/xcoff.go",
@@ -96,6 +116,7 @@ var linkerOverlayFiles = []string{
 	"cmd/link/internal/wasm/asm.go",
 	"cmd/internal/goobj/builtin.go",
 	"cmd/internal/objabi/garble.go",
+	"cmd/internal/objabi/garble_methods.go",
 	"cmd/internal/objabi/funcid.go",
 	"cmd/internal/objabi/pkgspecial.go",
 }
@@ -132,7 +153,7 @@ func loadToolchainPatches(majorGoVersion string) (version string, sourceFiles, p
 			if file.IsCopy || file.IsRename {
 				return fmt.Errorf("unsupported patch operation (copy/rename) for %q", file.OldName)
 			}
-			if !file.IsNew {
+			if !file.IsNew && !patchFiles[file.OldName] {
 				sourceFiles[file.OldName] = true
 			}
 			if file.IsDelete {
@@ -226,19 +247,10 @@ func buildPatchOverlay(goRoot, workingDir string, patchFiles, deletedFiles map[s
 	return overlay
 }
 
-func makeFileSet(files []string) map[string]bool {
-	set := make(map[string]bool, len(files))
-	for _, file := range files {
-		set[file] = true
-	}
-	return set
-}
-
 func filterFiles(files map[string]bool, allowedFiles []string) map[string]bool {
-	allowed := makeFileSet(allowedFiles)
 	filtered := make(map[string]bool)
-	for file := range files {
-		if allowed[file] {
+	for _, file := range allowedFiles {
+		if _, ok := files[file]; ok {
 			filtered[file] = true
 		}
 	}
@@ -430,19 +442,13 @@ func hashFiles(paths []string) (string, error) {
 	return base64.RawStdEncoding.EncodeToString(h.Sum(nil)), nil
 }
 
-func collectOverlayFiles(goSrcRoot, goRoot string, patchFiles map[string]bool, extraFiles []string) (relFiles []string, absFiles []string) {
+func collectOverlayFiles(goSrcRoot, goRoot string, files []string) (relFiles []string, absFiles []string) {
 	if goSrcRoot == "" || goSrcRoot == goRoot {
 		return nil, nil
 	}
 
 	seen := make(map[string]bool)
-	for file := range patchFiles {
-		modifiedPath := filepath.Join(goSrcRoot, "src", file)
-		if fileExists(modifiedPath) {
-			seen[file] = true
-		}
-	}
-	for _, file := range extraFiles {
+	for _, file := range files {
 		modifiedPath := filepath.Join(goSrcRoot, "src", file)
 		if fileExists(modifiedPath) {
 			seen[file] = true
@@ -510,7 +516,7 @@ func patchAndBuildTool(toolName, toolPkg, goSrcRoot, goRoot, goVersion, cacheDir
 	toolPatchFiles := filterFiles(patchFiles, extraOverlayFiles)
 	toolDeletedFiles := filterFiles(deletedFiles, extraOverlayFiles)
 
-	overlayRelFiles, overlayAbsFiles := collectOverlayFiles(goSrcRoot, goRoot, toolPatchFiles, extraOverlayFiles)
+	overlayRelFiles, overlayAbsFiles := collectOverlayFiles(goSrcRoot, goRoot, extraOverlayFiles)
 	overlayHash := ""
 	if len(overlayAbsFiles) > 0 {
 		overlayHash, err = hashFiles(overlayAbsFiles)

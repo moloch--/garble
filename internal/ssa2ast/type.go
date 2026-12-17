@@ -1,12 +1,21 @@
 package ssa2ast
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 	"strconv"
 )
+
+// ErrUnwritableVarType reports a value that has to survive a block boundary but
+// whose type the converted function-level declaration cannot write. A value of a
+// named type is assignable only to its own type, to an unnamed type with an
+// identical underlying type, or to an interface it implements, and an unexported
+// type of another package can be written as none of the first two.
+var ErrUnwritableVarType = errors.New("type cannot be written from another package, and no unnamed equivalent is assignable")
 
 type TypeConverter struct {
 	resolver ImportNameResolver
@@ -14,6 +23,307 @@ type TypeConverter struct {
 
 func NewTypeConverted(resolver ImportNameResolver) *TypeConverter {
 	return &TypeConverter{resolver: resolver}
+}
+
+// canName reports whether Convert writes typ as the named type itself, rather
+// than as a substitute such as its underlying type or an emulated interface for
+// an unexported type of another package.
+func (tc *TypeConverter) canName(typ types.Type) bool {
+	named, ok := types.Unalias(typ).(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	if obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
+		return false
+	}
+	return tc.resolver(obj.Pkg()) == nil || token.IsExported(obj.Name())
+}
+
+// VarUses reports how the values that share a cross-block declaration are used.
+// One declaration has to keep every operation of the group, and the operations
+// split into two kinds that a substitute type can only keep one of: a use that
+// needs the value's method set, and a use that needs its own type or its
+// underlying type. ConvertVar picks the substitute from this information
+// instead of from the type alone.
+//
+// A group that needs both kinds has no substitute at all: the emulated
+// interface of an unexported type has no length, elements or fields, and the
+// underlying type has no method set. ConvertVar fails closed for that group
+// rather than emitting a declaration only half of its uses typecheck against.
+type VarUses struct {
+	// MethodSet reports a use that needs the value's method set: a call of
+	// one of its methods, a method value, or a conversion of the value to an
+	// interface, which the underlying type would change the dynamic type of.
+	MethodSet bool
+	// Concrete reports a use that needs the value's own or underlying type:
+	// len, cap, indexing, slicing, ranging, append, copy, field access, or
+	// passing the value where the underlying type is wanted.
+	Concrete bool
+	// Structural reports the subset of Concrete that cannot work on the
+	// emulated interface at all, because it reads the value's structure rather
+	// than only its methods. A group that needs both the structure and the
+	// method set has no writable declaration: the underlying type has no
+	// methods, and the interface has no length, elements or fields.
+	//
+	// Structural is not set for uses that an interface value also supports, so
+	// a group whose only other use is a comparison keeps its interface and
+	// keeps building.
+	Structural bool
+	// GenericMethod reports a use that calls a method with type parameters of
+	// its own. An interface method cannot declare them, so the emulated
+	// interface cannot carry the call and the group fails closed.
+	GenericMethod bool
+}
+
+// ConvertVar converts the type of a variable declared by the converted
+// function body, rather than the type of an expression inside it.
+//
+// A cross-block variable holds every operation its SSA value supports, not
+// only method calls, so the declaration has to keep the value assignable. A
+// value of a named type is assignable to its own type, to an interface it
+// implements, and to an unnamed type with an identical underlying type. The
+// first is unavailable for a type of another package that is not exported, and
+// the second keeps only the exported methods, which loses len, indexing,
+// slicing, ranging, field access and argument passing. The third is the useful
+// substitute where it exists: an unexported method cannot be called from
+// another package anyway, and a value of the named type is assignable to an
+// unnamed type with the same structure.
+//
+// Where none of the three can be written the conversion fails with an
+// ErrUnwritableVarType error naming the type. A named basic type is the clearest
+// example: every predeclared basic type is a named type too, so the value is not
+// assignable to the underlying type that could be written for it. Emitting the
+// substituted declaration anyway would leave a typecheck error in the generated
+// source that no longer mentions the value's type.
+func (tc *TypeConverter) ConvertVar(typ types.Type, uses VarUses) (ast.Expr, error) {
+	declared, ok := tc.varType(typ, uses)
+	if !ok {
+		return nil, fmt.Errorf("type %s: %w", typ, ErrUnwritableVarType)
+	}
+	return tc.Convert(declared)
+}
+
+// varType reports the type to declare for a cross-block variable of typ, and
+// whether the converted source can declare one at all. It tries the type
+// itself first, then the substitutes that keep as much of the value as the
+// generated file can express.
+func (tc *TypeConverter) varType(typ types.Type, uses VarUses) (types.Type, bool) {
+	candidates := []types.Type{typ}
+	if named, ok := types.Unalias(typ).(*types.Named); ok {
+		obj := named.Obj()
+		switch {
+		case tc.canName(typ):
+			// Written as itself, which the candidate above already covers.
+		case obj.Pkg() == nil || obj.Parent() != obj.Pkg().Scope():
+			// A named type declared in a local (function or block) scope is
+			// not part of the converted output, so Convert writes its
+			// underlying type.
+			candidates = append(candidates, named.Underlying())
+		default:
+			// An unexported type of another package. The interface of its
+			// exported methods keeps the method calls, but only when the
+			// value implements it, which a pointer-receiver method alone does
+			// not. It also replaces every other operation the value supports,
+			// so it is only the declaration of a group whose values are not
+			// used for anything but their method set; a group used any other
+			// way takes the underlying type, which is writable and
+			// assignable, and keeps len, indexing, slicing, ranging, field
+			// access and argument passing.
+			//
+			// A group whose values are used through the method set and also
+			// through their structure is the one shape neither substitute can
+			// serve: the interface has no length, elements or fields, and the
+			// underlying type has no method set. Emitting the interface anyway
+			// left a typecheck error in the generated source on a variable name
+			// the user never wrote, so this group fails closed with
+			// ErrUnwritableVarType like the other shapes the file cannot
+			// express.
+			if uses.GenericMethod {
+				return nil, false
+			}
+			iface := exportedMethodInterface(named)
+			if iface != nil {
+				if uses.MethodSet && uses.Structural {
+					return nil, false
+				}
+				if uses.MethodSet || !uses.Concrete {
+					candidates = append(candidates, iface)
+				}
+			}
+			candidates = append(candidates, named.Underlying())
+		}
+	}
+	for _, candidate := range candidates {
+		// Convert has to write the declared type as itself, and the value of
+		// the SSA type has to stay assignable to it. Both fail together for
+		// the shapes of this class that the type system does not let the
+		// generated file express, such as a named basic type or a pointer to
+		// an unexported struct of another package.
+		if tc.spellable(candidate) && types.AssignableTo(typ, candidate) {
+			return candidate, true
+		}
+	}
+	return nil, false
+}
+
+// isGenericMethod reports whether method declares type parameters of its own.
+// An interface method cannot declare them, so an emulated interface has to
+// omit such a method.
+func isGenericMethod(method *types.Func) bool {
+	return method.Signature().TypeParams().Len() > 0
+}
+
+// exportedMethodInterface reports the interface of a named type's exported
+// non-generic methods, or nil when it has none.
+func exportedMethodInterface(named *types.Named) *types.Interface {
+	var methods []*types.Func
+	for i := range named.NumMethods() {
+		method := named.Method(i)
+		if !token.IsExported(method.Name()) || isGenericMethod(method) {
+			continue
+		}
+		// An interface method carries no receiver, and the assignability
+		// check that consumes this interface needs one that does not.
+		sig := method.Type().(*types.Signature)
+		methods = append(methods, types.NewFunc(method.Pos(), method.Pkg(), method.Name(),
+			types.NewSignatureType(nil, nil, nil, sig.Params(), sig.Results(), sig.Variadic())))
+	}
+	if len(methods) == 0 {
+		return nil
+	}
+	return types.NewInterfaceType(methods, nil).Complete()
+}
+
+// Writable reports whether Convert writes typ as itself when the converted file
+// belongs to pkg, without substituting an underlying type or an emulated
+// interface anywhere inside it. A caller that uses the result as a conversion
+// target rather than as a declaration needs this check: an emulated interface is
+// not assignable back to the type it emulates, so converting into it produces a
+// value of the wrong type. Unlike spellable it answers from pkg rather than from
+// the import resolver, so asking whether a candidate is usable does not add an
+// import to the generated file.
+func (tc *TypeConverter) Writable(pkg *types.Package, typ types.Type) bool {
+	return spellableAs(typ, func(typ types.Type) bool {
+		named, ok := typ.(*types.Named)
+		if !ok {
+			return false
+		}
+		obj := named.Obj()
+		if obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
+			return false
+		}
+		return obj.Pkg() == nil || obj.Pkg() == pkg || token.IsExported(obj.Name())
+	})
+}
+
+// writesExact checks the type written inside new. Convert expands local
+// named types wherever they occur, but substituting an interface for a
+// foreign type would change the allocation's element type.
+func (tc *TypeConverter) writesExact(typ types.Type) bool {
+	var expanding []*types.Named
+	var checkName func(types.Type) bool
+	checkName = func(t types.Type) bool {
+		named := t.(*types.Named)
+		obj := named.Obj()
+		if obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
+			// A recursive local type has no finite anonymous spelling.
+			if slices.Contains(expanding, named) {
+				return false
+			}
+			expanding = append(expanding, named)
+			ok := spellableAs(named.Underlying(), checkName)
+			expanding = expanding[:len(expanding)-1]
+			return ok
+		}
+		if !tc.canName(named) {
+			return false
+		}
+		for i := range named.TypeArgs().Len() {
+			if !spellableAs(named.TypeArgs().At(i), checkName) {
+				return false
+			}
+		}
+		return true
+	}
+	return spellableAs(typ, checkName)
+}
+
+// spellable reports whether Convert writes typ as itself, without substituting
+// an underlying type or an emulated interface anywhere inside it.
+func (tc *TypeConverter) spellable(typ types.Type) bool {
+	return spellableAs(typ, tc.canName)
+}
+
+func spellableAs(typ types.Type, canName func(types.Type) bool) bool {
+	switch typ := types.Unalias(typ).(type) {
+	case *types.Basic:
+		return true
+	case *types.Named:
+		return canName(typ)
+	case *types.Array:
+		return spellableAs(typ.Elem(), canName)
+	case *types.Chan:
+		return spellableAs(typ.Elem(), canName)
+	case *types.Interface:
+		for i := range typ.NumEmbeddeds() {
+			if !spellableAs(typ.EmbeddedType(i), canName) {
+				return false
+			}
+		}
+		for i := range typ.NumExplicitMethods() {
+			if !spellableAs(typ.ExplicitMethod(i).Type(), canName) {
+				return false
+			}
+		}
+		return true
+	case *types.Map:
+		return spellableAs(typ.Key(), canName) && spellableAs(typ.Elem(), canName)
+	case *types.Pointer:
+		return spellableAs(typ.Elem(), canName)
+	case *types.Signature:
+		if typeParams := typ.TypeParams(); typeParams != nil {
+			for i := range typeParams.Len() {
+				// Convert writes the underlying type of the constraint.
+				if !spellableAs(typeParams.At(i).Constraint().Underlying(), canName) {
+					return false
+				}
+			}
+		}
+		return spellableTupleAs(typ.Params(), canName) && spellableTupleAs(typ.Results(), canName)
+	case *types.TypeParam:
+		// Convert writes the type parameter's own name.
+		return true
+	case *types.Union:
+		for i := range typ.Len() {
+			if !spellableAs(typ.Term(i).Type(), canName) {
+				return false
+			}
+		}
+		return true
+	case *types.Slice:
+		return spellableAs(typ.Elem(), canName)
+	case *types.Struct:
+		for i := range typ.NumFields() {
+			if !spellableAs(typ.Field(i).Type(), canName) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func spellableTupleAs(tuple *types.Tuple, canName func(types.Type) bool) bool {
+	if tuple == nil {
+		return true
+	}
+	for i := range tuple.Len() {
+		if !spellableAs(tuple.At(i).Type(), canName) {
+			return false
+		}
+	}
+	return true
 }
 
 func (tc *TypeConverter) Convert(typ types.Type) (ast.Expr, error) {
@@ -111,7 +421,7 @@ func (tc *TypeConverter) Convert(typ types.Type) (ast.Expr, error) {
 				var methods []*types.Func
 				for i := range typ.NumMethods() {
 					method := typ.Method(i)
-					if token.IsExported(method.Name()) {
+					if token.IsExported(method.Name()) && !isGenericMethod(method) {
 						methods = append(methods, method)
 					}
 				}
@@ -152,50 +462,18 @@ func (tc *TypeConverter) Convert(typ types.Type) (ast.Expr, error) {
 		}
 		return &ast.StarExpr{X: expr}, nil
 	case *types.Signature:
-		funcSigExpr := &ast.FuncType{Params: &ast.FieldList{}}
-		if sigParams := typ.Params(); sigParams != nil {
-			for i := range sigParams.Len() {
-				param := sigParams.At(i)
-
-				var paramType ast.Expr
-				if typ.Variadic() && i == sigParams.Len()-1 {
-					slice := param.Type().(*types.Slice)
-
-					eltExpr, err := tc.Convert(slice.Elem())
-					if err != nil {
-						return nil, err
-					}
-					paramType = &ast.Ellipsis{Elt: eltExpr}
-				} else {
-					paramExpr, err := tc.Convert(param.Type())
-					if err != nil {
-						return nil, err
-					}
-					paramType = paramExpr
-				}
-				f := &ast.Field{Type: paramType}
-				if name := param.Name(); name != "" {
-					f.Names = []*ast.Ident{ast.NewIdent(name)}
-				}
-				funcSigExpr.Params.List = append(funcSigExpr.Params.List, f)
-			}
+		params, err := tc.convertTuple(typ.Params(), typ.Variadic())
+		if err != nil {
+			return nil, err
 		}
-		if sigResults := typ.Results(); sigResults != nil {
-			funcSigExpr.Results = &ast.FieldList{}
-			for i := range sigResults.Len() {
-				result := sigResults.At(i)
-				resultExpr, err := tc.Convert(result.Type())
-				if err != nil {
-					return nil, err
-				}
-
-				f := &ast.Field{Type: resultExpr}
-				if name := result.Name(); name != "" {
-					f.Names = []*ast.Ident{ast.NewIdent(name)}
-				}
-				funcSigExpr.Results.List = append(funcSigExpr.Results.List, f)
-			}
+		if params == nil {
+			params = &ast.FieldList{}
 		}
+		results, err := tc.convertTuple(typ.Results(), false)
+		if err != nil {
+			return nil, err
+		}
+		funcSigExpr := &ast.FuncType{Params: params, Results: results}
 		if typeParams := typ.TypeParams(); typeParams != nil {
 			funcSigExpr.TypeParams = &ast.FieldList{}
 			for i := range typeParams.Len() {
@@ -256,4 +534,33 @@ func (tc *TypeConverter) Convert(typ types.Type) (ast.Expr, error) {
 	default:
 		return nil, fmt.Errorf("type %v: %w", typ, ErrUnsupported)
 	}
+}
+
+// convertTuple converts function parameters or results, preserving their names.
+func (tc *TypeConverter) convertTuple(tuple *types.Tuple, variadic bool) (*ast.FieldList, error) {
+	if tuple == nil {
+		return nil, nil
+	}
+	fields := &ast.FieldList{}
+	for i := range tuple.Len() {
+		v := tuple.At(i)
+		typ := v.Type()
+		ellipsis := variadic && i == tuple.Len()-1
+		if ellipsis {
+			typ = typ.(*types.Slice).Elem()
+		}
+		expr, err := tc.Convert(typ)
+		if err != nil {
+			return nil, err
+		}
+		if ellipsis {
+			expr = &ast.Ellipsis{Elt: expr}
+		}
+		field := &ast.Field{Type: expr}
+		if name := v.Name(); name != "" {
+			field.Names = []*ast.Ident{ast.NewIdent(name)}
+		}
+		fields.List = append(fields.List, field)
+	}
+	return fields, nil
 }

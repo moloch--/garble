@@ -6,6 +6,7 @@ stderr 'flag provided but not defined'
 # Note that we rely on the unix-like TMPDIR env var name.
 [!windows] ! grepfiles ${TMPDIR} 'go-build'
 
+env GARBLE_EXPERIMENTAL_CONTROLFLOW=1
 exec garble build
 exec ./main
 cp stderr main.stderr
@@ -14,10 +15,10 @@ cp stderr main.stderr
 # This output is not reproducible between 'go test' runs,
 # so we can't use a static golden file.
 grep 'goroutine 1 \[running\]' main.stderr
-# Note that ExportedLibMethod isn't obfuscated.
+
 # Note that we use long names like "long_lib.go",
 # because an obfuscated filename could realistically end with "lib".
-! grep 'ExportedLib(Type|Field)|unexportedMainFunc|test/main|long_main\.go|long_lib\.go' main.stderr
+! grep 'ExportedLib(Type|Field|Method)|unexportedMainFunc|test/main|long_main\.go|long_lib\.go' main.stderr
 
 stdin main.stderr
 exec garble reverse .
@@ -28,14 +29,27 @@ cmp stdout reverse.stdout
 [!windows] ! grepfiles ${TMPDIR} 'garble|importcfg|cache\.gob|\.go'
 
 # Test-only sources are compiled into test variants, not the ordinary package.
+# Compare frame output without verbose per-test elapsed times.
 go test -c -trimpath -o plain-test$exe .
-exec ./plain-test$exe -test.run=TestReverse -test.v
+exec ./plain-test$exe -test.run=TestReverse
 cp stdout test.expected
 exec garble test -c -o obfuscated-test$exe .
-exec ./obfuscated-test$exe -test.run=TestReverse -test.v
+exec ./obfuscated-test$exe -test.run=TestReverse
 stdin stdout
 exec garble reverse -test .
 cmp stdout test.expected
+
+# A package whose sources are all test files is compiled into a test variant,
+# and its plain listing entry carries no compiled files of its own. Its symbols
+# still have to reverse to the plain package path rather than keep the hash.
+go test -c -trimpath -o plain-only$exe ./case/onlytest
+exec ./plain-only$exe
+cp stdout only.expected
+exec garble test -c -o obfuscated-only$exe ./case/onlytest
+exec ./obfuscated-only$exe
+stdin stdout
+exec garble reverse -test ./case/onlytest
+cmp stdout only.expected
 
 [short] stop # no need to verify this with -short
 
@@ -43,6 +57,50 @@ cmp stdout test.expected
 go build -trimpath
 exec ./main
 cmp stderr reverse.stdout
+
+# A -cover build compiles a generated copy of each file, whose byte offsets are
+# not those of the source and which cmd/cover names in a whole-file "//line"
+# directive. Its markers carry the logical position instead, so a reversed frame
+# must name the source file rather than the hash of the copy's offset.
+exec garble -seed=0002deadbeefcafe build -cover -o obfuscated-cover$exe .
+exec ./obfuscated-cover$exe
+stdin stderr
+exec garble -seed=0002deadbeefcafe reverse .
+stdout 'lib filename: test/main/lib/long_lib\.go'
+stdout 'test/main/long_main\.go:36'
+stdout 'test/main/lib/long_lib\.go:33'
+
+# The go statement owns the position of a goroutine's creation site, which a
+# panic trace prints as "created by". Reverse it to the same line as plain Go.
+go build -trimpath -o goroutine-plain$exe ./case/goroutine
+! exec ./goroutine-plain$exe
+stderr 'goroutine_site\.go:10\b'
+exec garble build -o goroutine-obfuscated$exe ./case/goroutine
+! exec ./goroutine-obfuscated$exe
+cp stderr goroutine-obfuscated.stderr
+stdin goroutine-obfuscated.stderr
+exec garble reverse ./case/goroutine
+stdout 'goroutine_site\.go:10\b'
+stdout 'goroutine_site\.go:5\b'
+
+# A panic raised while evaluating a package-level variable initializer is
+# reported at that expression, which is neither a statement nor a call. The
+# frame must name the source file and the line plain Go reports, and reverse
+# must restore both: the comment block shifts every printed line after it, so a
+# frame that keeps the printed line would name the wrong one. The build is a
+# -literals one because it prints a generated decoder declaration ahead of the
+# first variable, whose synthetic position must not stand in for the
+# initializer's own.
+go build -trimpath -o initpanic-plain$exe ./case/initpanic
+! exec ./initpanic-plain$exe
+stderr 'initpanic\.go:9\b'
+exec garble -literals build -o initpanic-obfuscated$exe ./case/initpanic
+! exec ./initpanic-obfuscated$exe
+cp stderr initpanic-obfuscated.stderr
+stdin initpanic-obfuscated.stderr
+exec garble -literals reverse ./case/initpanic
+stdout 'initpanic\.go:9\b'
+! stdout '\?\?:'
 
 # Ensure that we can still reverse with -literals.
 exec garble -literals build
@@ -78,10 +136,37 @@ stdin tag.stderr
 exec garble reverse -tags sometag ./case/tag
 stdout main\.CallerFuncName
 
+# An -overlay replacement is what the build compiles, so both inspection
+# commands describe that source rather than the file the listing names: the
+# map lists the object the build emits, and a frame inside the overlaid file
+# reverses to the file and line plain Go reports. The overlay also adds a file
+# that exists only in the mapping, which the map has to parse as well.
+go build -trimpath -overlay=overlay.json -o overlay-plain$exe ./case/overlay
+! exec ./overlay-plain$exe
+stderr 'lib\.go:5\b'
+exec garble build -overlay=overlay.json -o overlay-obfuscated$exe ./case/overlay
+! exec ./overlay-obfuscated$exe
+cp stderr overlay-obfuscated.stderr
+! grep 'case/overlay' overlay-obfuscated.stderr
+stdin overlay-obfuscated.stderr
+exec garble reverse -overlay=overlay.json ./case/overlay
+stdout 'case/overlay/lib\.Fail\('
+stdout 'lib\.go:5\b'
+! stdout '\?\?:'
+exec garble map -overlay=overlay.json ./case/overlay/lib
+stdout '"Fail"'
+! stdout 'DiskOnly'
+exec garble map -overlay=overlay-added.json ./case/overlay/lib
+stdout '"Added"'
+
 -- go.mod --
 module test/main
 
 go 1.23
+
+require test/dep v0.0.0
+
+replace test/dep => ./dep
 -- reverse_test.go --
 package main
 
@@ -108,6 +193,34 @@ func TestReverseExternalFile(t *testing.T) {
 	_, file, line, ok := runtime.Caller(0)
 	fmt.Printf("external test frame: %s:%d:%t\n", file, line, ok)
 }
+
+// externalFrameName reports the symbol name of a function declared in the
+// external test package, so that reversing it has to restore that package path.
+func externalFrameName() string {
+	pc, _, _, _ := runtime.Caller(0)
+	return runtime.FuncForPC(pc).Name()
+}
+
+func TestReverseExternalName(t *testing.T) {
+	fmt.Printf("external test func name: %s\n", externalFrameName())
+}
+-- case/onlytest/only_test.go --
+package onlytest
+
+import (
+	"fmt"
+	"runtime"
+	"testing"
+)
+
+func onlyTestFrameName() string {
+	pc, _, _, _ := runtime.Caller(0)
+	return runtime.FuncForPC(pc).Name()
+}
+
+func TestName(t *testing.T) {
+	fmt.Printf("test-only package func name: %s\n", onlyTestFrameName())
+}
 -- long_main.go --
 package main
 
@@ -130,12 +243,16 @@ func main() {
 	_, filename, _, _ := runtime.Caller(0)
 	println()
 	println("main filename:", filename)
+	callSites()
+	statementPanic()
+	deferredWithoutDirective()
+	flattenSites()
 }
 
 type Logger struct{}
 
 func (l *Logger) Fields(args ...any) *Logger { return l }
-func (l *Logger) Info(message string) { _ = log.Output(2, message) }
+func (l *Logger) Info(message string)        { _ = log.Output(2, message) }
 
 func unexportedMainFunc() {
 	anonFunc := func() {
@@ -147,6 +264,30 @@ func unexportedMainFunc() {
 	anonFunc()
 }
 
+func deferredWithoutDirective() {
+	defer func() {
+		_, file, line, _ := runtime.Caller(1)
+		println("deferred parent:", file, line)
+	}()
+	/* Removing an ordinary trailing comment can change the distance
+	from the last call marker to the function's closing brace.
+	No source line directive is needed to trigger this drift. */
+}
+
+-- dep/go.mod --
+module test/dep
+
+go 1.23
+
+-- dep/dep.go --
+package dep
+
+import "runtime/debug"
+
+// Stack captures the current stack from a dependency outside the main module,
+// so that the traceback carries the module-qualified name of its file.
+func Stack() []byte { return debug.Stack() }
+
 -- lib/long_lib.go --
 package lib
 
@@ -155,7 +296,7 @@ import (
 	"io"
 	"regexp"
 	"runtime"
-	"runtime/debug"
+	"test/dep"
 )
 
 type ExportedLibType struct {
@@ -180,7 +321,7 @@ func printStackTrace(w io.Writer) error {
 
 	// Keep this comment here, because comments affect line numbers.
 
-	stack := debug.Stack()
+	stack := dep.Stack()
 	stack = rxCallArgs.ReplaceAll(stack, []byte("(...)"))
 	stack = rxPointer.ReplaceAll(stack, []byte("+0x??"))
 
@@ -210,6 +351,19 @@ func main() {
 	_, file, line, _ = runtime.Caller(0)
 	fmt.Printf("absolute=%s:%d\n", file, line)
 	fmt.Printf("absolute-file=%s\n", file)
+	deferredSite()
+}
+
+// A deferred call reports its return site at the enclosing function's closing
+// brace, which is not a statement and so needs a position of its own.
+//
+//line virtual/deferred.go:200
+func deferredSite() {
+	defer func() {
+		_, file, line, _ := runtime.Caller(1)
+		fmt.Printf("deferred-parent=%s:%d\n", file, line)
+	}()
+//line virtual/deferred.go:201
 }
 
 -- case/tag/main.go --
@@ -229,20 +383,277 @@ func CallerFuncName() string {
 	return fn.Name()
 }
 
+-- statement_site.go --
+package main
+
+import (
+	"runtime"
+	"strconv"
+)
+
+var buf [1]byte
+
+var idx = 7
+
+//go:noinline
+func statementPanic() {
+	pc, _, _, _ := runtime.Caller(0)
+	entry := runtime.FuncForPC(pc).Entry()
+	defer func() {
+		if recover() == nil {
+			panic("missing bounds panic")
+		}
+		var pcs [32]uintptr
+		frames := runtime.CallersFrames(pcs[:runtime.Callers(0, pcs[:])])
+		for {
+			frame, more := frames.Next()
+			if frame.Entry == entry {
+				println("statement panic:", frame.File+":"+strconv.Itoa(frame.Line))
+				return
+			}
+			if !more {
+				panic("missing statement panic frame")
+			}
+		}
+	}()
+	// A runtime-raised panic must not inherit the preceding call's line.
+	println("before statement panic")
+	_ = buf[idx]
+}
+
+-- flatten_sites.go --
+package main
+
+import (
+	"runtime"
+	"strconv"
+)
+
+// A control-flow converted function rebuilds its statements from SSA, so a
+// runtime-raised panic inside it is positioned at the operator token of the
+// panicking expression rather than at the start of its statement. Those
+// positions must still reverse, or the frame keeps a hashed file name.
+
+// flattenEntry returns the entry PC of the calling function, which the
+// conversion keeps.
+func flattenEntry() uintptr {
+	pc, _, _, _ := runtime.Caller(1)
+	return runtime.FuncForPC(pc).Entry()
+}
+
+func recoverFlattenedPanic(label string, entry uintptr) {
+	if recover() == nil {
+		panic("missing flattened panic")
+	}
+	var pcs [32]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(0, pcs[:])])
+	for {
+		frame, more := frames.Next()
+		if frame.Entry == entry {
+			println(label+":", frame.File+":"+strconv.Itoa(frame.Line))
+			return
+		}
+		if !more {
+			panic("missing flattened panic frame")
+		}
+	}
+}
+
+//garble:controlflow
+func flattenedDividePanic() {
+	defer recoverFlattenedPanic("flattened divide", flattenEntry())
+	zero := 0
+	_ = 7 / zero
+}
+
+//garble:controlflow
+func flattenedAssertPanic() {
+	defer recoverFlattenedPanic("flattened assert", flattenEntry())
+	var value any = 1
+	_ = value.(string)
+}
+
+//garble:controlflow
+func flattenedIndexPanic() {
+	defer recoverFlattenedPanic("flattened index", flattenEntry())
+	values := []int{1, 2, 3}
+	i := 5
+	_ = values[i]
+}
+
+//garble:controlflow
+func flattenedSlicePanic() {
+	defer recoverFlattenedPanic("flattened slice", flattenEntry())
+	values := []int{1, 2, 3}
+	_ = values[1:9]
+}
+
+//garble:controlflow
+func flattenedMapPanic() {
+	defer recoverFlattenedPanic("flattened map", flattenEntry())
+	var m map[string]int
+	m["x"] = 1
+}
+
+// A read through a nil pointer materializes the local struct type, which
+// go/printer prints over one line per field. The nil check sits on the type's
+// closing brace, so the statement marker has to keep covering it.
+//
+//garble:controlflow
+func flattenedFieldPanic() {
+	defer recoverFlattenedPanic("flattened field", flattenEntry())
+	type inner struct {
+		N int64
+		M int64
+	}
+	var p *inner
+	_ = p.N
+}
+
+func flattenSites() {
+	flattenedDividePanic()
+	flattenedAssertPanic()
+	flattenedIndexPanic()
+	flattenedSlicePanic()
+	flattenedMapPanic()
+	flattenedFieldPanic()
+}
+
+-- case/goroutine/goroutine_site.go --
+package main
+
+//go:noinline
+func panicSite() {
+	panic("case-goroutine-panic")
+}
+
+//go:noinline
+func spawn() {
+	go panicSite()
+}
+
+func main() {
+	block := make(chan struct{})
+	spawn()
+	<-block
+}
+
+-- case/initpanic/initpanic.go --
+package main
+
+import "fmt"
+
+// The comment block shifts every printed line after it, because garble
+// removes non-directive comments from the compiled source.
+var xs = []int{1, 2, 3}
+
+var boom = xs[7]
+
+func main() {
+	fmt.Println("unreachable", boom)
+}
+
+-- call_sites.go --
+package main
+
+import (
+	"runtime"
+	"strconv"
+)
+
+//go:noinline
+func callSites() {
+	// Each call's parenthesis must have its own position marker.
+	func() {
+		reportCallers("iife")
+	}()
+	s := site{}
+	s.
+		report()
+	s.
+		chain().
+		report()
+}
+
+type site struct{}
+
+func (s site) chain() site { return s }
+
+func (site) report() { reportCallers("multiline") }
+
+func reportCallers(label string) {
+	for skip := 1; skip <= 2; skip++ {
+		_, file, line, _ := runtime.Caller(skip)
+		println(label, file+":"+strconv.Itoa(line))
+	}
+}
+
 -- reverse.stdout --
 lib filename: test/main/lib/long_lib.go
 
 goroutine 1 [running]:
+test/dep.Stack(...)
+	test/dep@v0.0.0/dep.go:7
 test/main/lib.printStackTrace(...)
 	test/main/lib/long_lib.go:33 +0x??
 test/main/lib.(*ExportedLibType).ExportedLibMethod(...)
 	test/main/lib/long_lib.go:20 +0x??
 main.unexportedMainFunc.func1(...)
-	test/main/long_main.go:32
+	test/main/long_main.go:36
 main.unexportedMainFunc(...)
-	test/main/long_main.go:36 +0x??
+	test/main/long_main.go:40 +0x??
 main.main(...)
 	test/main/long_main.go:12 +0x??
 test/main/long_main.go:17: first
 
 main filename: test/main/long_main.go
+iife test/main/call_sites.go:12
+iife test/main/call_sites.go:13
+multiline test/main/call_sites.go:26
+multiline test/main/call_sites.go:16
+multiline test/main/call_sites.go:26
+multiline test/main/call_sites.go:19
+before statement panic
+statement panic: test/main/statement_site.go:35
+deferred parent: test/main/long_main.go 51
+flattened divide: test/main/flatten_sites.go:42
+flattened assert: test/main/flatten_sites.go:49
+flattened index: test/main/flatten_sites.go:57
+flattened slice: test/main/flatten_sites.go:64
+flattened map: test/main/flatten_sites.go:71
+flattened field: test/main/flatten_sites.go:86
+-- case/overlay/main.go --
+package main
+
+import "test/main/case/overlay/lib"
+
+func main() {
+	println(lib.Common())
+	lib.Fail()
+}
+-- case/overlay/lib/lib.go --
+package lib
+
+// DiskOnly exists only in the file the listing names.
+func DiskOnly() string { return "disk-only" }
+
+// Common is declared on both sides, with different values.
+func Common() string { return "disk-common" }
+-- case/overlay/backing/lib.txt --
+package lib
+
+func Fail() {
+	empty := []string{}
+	println(empty[1])
+}
+
+func Common() string { return "overlay-common" }
+-- case/overlay/backing/extra.txt --
+package lib
+
+// Added exists only in the overlay, which declares its file as well.
+func Added() string { return "added" }
+-- overlay.json --
+{"Replace":{"case/overlay/lib/lib.go":"case/overlay/backing/lib.txt"}}
+-- overlay-added.json --
+{"Replace":{"case/overlay/lib/lib.go":"case/overlay/backing/lib.txt","case/overlay/lib/extra.go":"case/overlay/backing/extra.txt"}}

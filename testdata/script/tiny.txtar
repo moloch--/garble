@@ -1,5 +1,5 @@
 # Tiny mode
-exec garble -tiny build
+exec garble -tiny -seed=AAAAAAAAAAA build
 ! binsubstr main$exe 'garble_main.go' 'fmt/print.go'
 ! binsubstr main$exe 'fatal: morestack on g0'
 ! binsubstr main$exe 'all goroutines are asleep - deadlock!' 'no goroutines (main called runtime.Goexit) - deadlock!'
@@ -17,22 +17,78 @@ stderr '^funcline.local: \? 0$'
 stderr '^funcline.stdlib: \? 0$'
 stderr '^callersframes.removed true$'
 stderr '^recovered: ya like jazz?'
-! stderr 'panic: oh noes' # panics are hidden
+# An unrecovered string panic prints a single token instead of its message.
+stderr '^panic: [0-9a-f]{16}$'
 stderr 'funcExported false funcUnexported true'
 stderr 'funcStructExported false funcStructUnexported true'
-# The runtime consumes a handful of function names as data even in -tiny:
-# reflect's call stubs keep their exact names so runtime.stkframe.argMapInternal
-# can select their dynamic GC argument maps, value-method wrappers keep a
-# panicwrap-parseable name, and the goroutine and sentinel names feed other
-# runtime predicates.
+# Runtime consumers use the same hashed sentinel/stub names as the linker.
+# Dynamic GC argument maps, wrapper recovery, and goroutine classification
+# remain valid without exposing the original declaration names.
 stderr '^systemgoroutines.count 1$'
-stderr '^makefunc.name reflect\.makeFuncStub value 107$'
-stderr '^methodvalue.name reflect\.methodValueCall value 213$'
+stderr '^makefunc.name reflect\.[[:alnum:]_]+ value 107$'
+stderr '^methodvalue.name reflect\.[[:alnum:]_]+ value 213$'
+! stderr 'makefunc.name reflect\.makeFuncStub|methodvalue.name reflect\.methodValueCall'
 stderr '^wrapper.name _\.\(\*_\)\._ recovered true$'
-stderr '^runtime.sentinels.goexit true gopanic true$'
+stderr '^runtime.sentinels.goexit false gopanic false$'
 # GOTRACEBACK controls more than traceback output, which tiny mode hides:
 # "crash" must still crash the process rather than exit with status 2.
 stderr '^single aborts: false crash aborts: true$'
+
+# A GODEBUG setting which asks the runtime for trace/debug output must not turn
+# into a startup fatal error. The init trace derives each package path from the
+# function name table, which tiny mode empties, so the lookup has to report no
+# path instead of indexing an empty name. Tiny mode stubs the runtime print
+# calls, so the trace itself is still not printed.
+env GODEBUG=inittrace=1
+! exec ./main$exe
+stderr '^panic: [0-9a-f]{16}$'
+! stderr '@[0-9.]+ ms, [0-9.]+ ms clock'
+env GODEBUG=
+
+# Panic values which are not plain strings are not formatted, so they stay
+# hidden rather than exposing their contents.
+! exec ./main$exe single
+stderr '^panic: hidden$'
+
+# The token maps back to the message without retaining any source position.
+# The program recovers its first panic and panics again, so the reported
+# message is the original one, the line a regular build prints first.
+! exec ./main$exe
+cp stderr panic.stderr
+
+# Reuse the same binary for an unrecovered string chain and an error-valued
+# panic during unwinding, and reverse all three outputs in one invocation.
+! exec ./main$exe chain
+cp stderr panic-chain.stderr
+! exec ./main$exe wrap
+cp stderr panic-wrap.stderr
+exec garble -tiny -seed=AAAAAAAAAAA reverse . panic.stderr panic-chain.stderr panic-wrap.stderr
+stdout '^panic: ya like jazz\?$'
+stdout '^panic: original message 1111$'
+stdout '^panic: original message 5555$'
+
+# Panics in imported packages reverse as well, including messages which the
+# compiler folds together from constant expressions.
+! exec ./main$exe helper
+cp stderr panic-helper.stderr
+exec garble -tiny -seed=AAAAAAAAAAA reverse . panic-helper.stderr
+stdout '^panic: helper exploded$'
+
+# Obfuscated string literals decode to the same message before the token is
+# computed, so -literals prints and reverses the identical token.
+exec garble -tiny -literals -seed=AAAAAAAAAAA build -o literals$exe
+! exec ./literals$exe
+cp stderr panic-literals.stderr
+exec garble -tiny -literals -seed=AAAAAAAAAAA reverse . panic-literals.stderr
+stdout '^panic: ya like jazz\?$'
+
+# The literal build decodes its message before the panic, and asks for the init
+# trace through the same name table, so it must behave the same way.
+env GODEBUG=inittrace=1
+! exec ./literals$exe
+stderr '^panic: [0-9a-f]{16}$'
+! stderr '@[0-9.]+ ms, [0-9.]+ ms clock'
+env GODEBUG=
 
 [short] stop # no need to verify this with -short
 
@@ -49,13 +105,14 @@ stderr '^recovered: ya like jazz?'
 stderr 'panic: oh noes'
 stderr 'funcExported false funcUnexported false'
 stderr 'funcStructExported false funcStructUnexported false'
-# The reflect stub names are kept in every mode, not just -tiny; the wrapper
-# name is obfuscated here, so only its recoverability is checked.
+# Default mode also hides the stub and sentinel names. The wrapper name is
+# obfuscated here, so only its recoverability is checked.
 stderr '^systemgoroutines.count 1$'
-stderr '^makefunc.name reflect\.makeFuncStub value 107$'
-stderr '^methodvalue.name reflect\.methodValueCall value 213$'
+stderr '^makefunc.name reflect\.[[:alnum:]_]+ value 107$'
+stderr '^methodvalue.name reflect\.[[:alnum:]_]+ value 213$'
+! stderr 'makefunc.name reflect\.makeFuncStub|methodvalue.name reflect\.methodValueCall'
 stderr '^wrapper.name .* recovered true$'
-stderr '^runtime.sentinels.goexit true gopanic true$'
+stderr '^runtime.sentinels.goexit false gopanic false$'
 stderr '^single aborts: false crash aborts: true$'
 -- go.mod --
 module test/main
@@ -75,6 +132,13 @@ func init() {
 		syscall.Setrlimit(syscall.RLIMIT_CORE, &lim)
 	}
 }
+-- helper/helper.go --
+package helper
+
+// Crash panics with a message the compiler folds from two constants.
+func Crash() {
+	panic("helper " + "exploded")
+}
 -- garble_main.go --
 package main
 
@@ -86,6 +150,8 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sync"
+
+	"test/main/helper"
 )
 
 var nilPtr *int
@@ -197,6 +263,25 @@ func childAborts(level string) bool {
 	return cmd.ProcessState.ExitCode() != 2
 }
 
+// panicChain panics with a plain string and panics again in a deferred
+// function while the first panic unwinds. Go reports the first message, the
+// one from the original panic, as its primary panic line.
+func panicChain() {
+	defer func() { panic("cleanup message 2222") }()
+	panic("original message 1111")
+}
+
+// wrapPanic is an error, so the panic raised by panicWrap during unwinding is
+// not a plain string while the original panic is.
+type wrapPanic struct{ msg string }
+
+func (e wrapPanic) Error() string { return e.msg }
+
+func panicWrap() {
+	defer func() { panic(wrapPanic{"cleanup failed 6666"}) }()
+	panic("original message 5555")
+}
+
 //go:noinline
 func printPositionInfo() {
 	pc, file, line, _ := runtime.Caller(0)
@@ -228,6 +313,15 @@ func printPositionInfo() {
 
 func main() {
 	if len(os.Args) > 1 {
+		if os.Args[1] == "helper" {
+			helper.Crash()
+		}
+		if os.Args[1] == "chain" {
+			panicChain()
+		}
+		if os.Args[1] == "wrap" {
+			panicWrap()
+		}
 		debug.SetTraceback(os.Args[1])
 		println(*nilPtr)
 	}

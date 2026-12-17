@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"maps"
@@ -58,17 +59,31 @@ func defaultImportNameResolver(pkg *types.Package) *ast.Ident {
 }
 
 type funcConverter struct {
-	importNameResolver  ImportNameResolver
-	tc                  *TypeConverter
+	importNameResolver ImportNameResolver
+	tc                 *TypeConverter
+	// pkg is the package the converted file belongs to, or nil when it is not
+	// known. It decides whether a name of that package can be written without
+	// the import resolver; see TypeConverter.Writable.
+	pkg                 *types.Package
 	namePrefix          string
 	valueNameMap        map[ssa.Value]string
 	ssaValueRemap       map[ssa.Value]ast.Expr
 	namedResultAllocs   map[*ssa.Alloc]string
 	markerInstrCallback func(map[string]types.Type) []ast.Stmt
+	// preStmts holds the declarations of constants quoted for the current
+	// block; see constOperand.
+	preStmts []ast.Stmt
+	// constVars caches the quoted form of a constant within one block, so the
+	// same constant is not declared twice in the same scope.
+	constVars map[*ssa.Const]string
 }
 
 func Convert(ssaFunc *ssa.Function, cfg *ConverterConfig) (*ast.FuncDecl, error) {
-	return newFuncConverter(cfg).convert(ssaFunc)
+	fc := newFuncConverter(cfg)
+	if ssaFunc.Pkg != nil {
+		fc.pkg = ssaFunc.Pkg.Pkg
+	}
+	return fc.convert(ssaFunc)
 }
 
 func newFuncConverter(cfg *ConverterConfig) *funcConverter {
@@ -103,6 +118,7 @@ func (fc *funcConverter) convertSignatureToFuncDecl(name string, signature *type
 		if err != nil {
 			return nil, err
 		}
+		setReceiverPos(recvTypeExpr, recv.Pos())
 		f := &ast.Field{Type: recvTypeExpr}
 		if recvName := recv.Name(); recvName != "" {
 			f.Names = []*ast.Ident{ast.NewIdent(recvName)}
@@ -110,6 +126,118 @@ func (fc *funcConverter) convertSignatureToFuncDecl(name string, signature *type
 		funcDecl.Recv = &ast.FieldList{List: []*ast.Field{f}}
 	}
 	return funcDecl, nil
+}
+
+// setReceiverPos gives the generated receiver expression the original receiver
+// position. go/types instantiates a generic receiver at the position of this
+// expression and resolves the instance's file through it, so an expression
+// without positions, including a pointer receiver's star, makes it look up a
+// nil token file and panic.
+func setReceiverPos(expr ast.Expr, pos token.Pos) {
+	if !pos.IsValid() {
+		return
+	}
+	switch expr := expr.(type) {
+	case *ast.Ident:
+		expr.NamePos = pos
+	case *ast.StarExpr:
+		expr.Star = pos
+	case *ast.SelectorExpr:
+		setReceiverPos(expr.X, pos)
+		expr.Sel.NamePos = pos
+	case *ast.IndexExpr:
+		setReceiverPos(expr.X, pos)
+		setReceiverPos(expr.Index, pos)
+	case *ast.IndexListExpr:
+		setReceiverPos(expr.X, pos)
+		for _, index := range expr.Indices {
+			setReceiverPos(index, pos)
+		}
+	case *ast.ParenExpr:
+		expr.Lparen = pos
+	}
+}
+
+// setStmtPos gives a generated statement the position of the SSA instruction it
+// was built from. Those positions are what the source printer turns into
+// reversible line markers; without them a converted function has no position
+// anywhere, so runtime frames, panics and garble reverse all report line 1 of
+// no file. Only the nodes which carry a statement's leading token are set, so
+// the printed source keeps the original line of the instruction.
+func setStmtPos(stmt ast.Stmt, pos token.Pos) {
+	if stmt == nil || !pos.IsValid() {
+		return
+	}
+	switch stmt := stmt.(type) {
+	case *ast.AssignStmt:
+		stmt.TokPos = pos
+		if len(stmt.Lhs) > 0 {
+			setExprPos(stmt.Lhs[0], pos)
+		} else if len(stmt.Rhs) > 0 {
+			setExprPos(stmt.Rhs[0], pos)
+		}
+	case *ast.ExprStmt:
+		setExprPos(stmt.X, pos)
+	case *ast.SendStmt:
+		setExprPos(stmt.Chan, pos)
+	case *ast.IncDecStmt:
+		stmt.TokPos = pos
+		setExprPos(stmt.X, pos)
+	case *ast.ReturnStmt:
+		stmt.Return = pos
+	case *ast.BranchStmt:
+		stmt.TokPos = pos
+	case *ast.DeferStmt:
+		stmt.Defer = pos
+	case *ast.GoStmt:
+		stmt.Go = pos
+	case *ast.IfStmt:
+		stmt.If = pos
+	case *ast.RangeStmt:
+		stmt.For = pos
+	case *ast.LabeledStmt:
+		setExprPos(stmt.Label, pos)
+	case *ast.BlockStmt:
+		stmt.Lbrace = pos
+	}
+}
+
+// setExprPos sets the position of the leading token of expr.
+func setExprPos(expr ast.Expr, pos token.Pos) bool {
+	if expr == nil || !pos.IsValid() {
+		return false
+	}
+	switch expr := expr.(type) {
+	case *ast.Ident:
+		expr.NamePos = pos
+	case *ast.SelectorExpr:
+		return setExprPos(expr.X, pos)
+	case *ast.IndexExpr:
+		return setExprPos(expr.X, pos)
+	case *ast.IndexListExpr:
+		return setExprPos(expr.X, pos)
+	case *ast.SliceExpr:
+		return setExprPos(expr.X, pos)
+	case *ast.TypeAssertExpr:
+		return setExprPos(expr.X, pos)
+	case *ast.StarExpr:
+		expr.Star = pos
+	case *ast.UnaryExpr:
+		expr.OpPos = pos
+	case *ast.BinaryExpr:
+		return setExprPos(expr.X, pos)
+	case *ast.ParenExpr:
+		expr.Lparen = pos
+	case *ast.CallExpr:
+		expr.Lparen = pos
+	case *ast.CompositeLit:
+		expr.Lbrace = pos
+	case *ast.FuncLit:
+		expr.Type.Func = pos
+	default:
+		return false
+	}
+	return true
 }
 
 func (fc *funcConverter) convertSignatureToFuncLit(signature *types.Signature) (*ast.FuncLit, error) {
@@ -157,12 +285,8 @@ func getFieldName(tp types.Type, index int) (string, error) {
 	return "", fmt.Errorf("field %d not found in %v", index, tp)
 }
 
-func (fc *funcConverter) castCallExpr(typ types.Type, x ssa.Value) (*ast.CallExpr, error) {
+func (fc *funcConverter) castCallExpr(typ types.Type, valExpr ast.Expr) (*ast.CallExpr, error) {
 	castExpr, err := fc.tc.Convert(typ)
-	if err != nil {
-		return nil, err
-	}
-	valExpr, err := fc.convertSsaValue(x)
 	if err != nil {
 		return nil, err
 	}
@@ -192,67 +316,90 @@ func (fc *funcConverter) getAnonFunctionName(val *ssa.Function) (*ast.Ident, err
 	return ast.NewIdent(fc.getAnonFuncName(anonFuncIdx)), nil
 }
 
+func functionPackage(val *ssa.Function) *types.Package {
+	if val.Pkg != nil {
+		return val.Pkg.Pkg
+	}
+	// Instantiated imported functions can have no SSA package.
+	if obj := val.Object(); obj != nil {
+		return obj.Pkg()
+	}
+	return nil
+}
+
+// convertFunction resolves a function reference and its type arguments.
+// For direct calls, it also consumes the receiver argument of a method call.
+// A nil call converts a function value without consuming arguments.
+func (fc *funcConverter) convertFunction(val *ssa.Function, call *ssa.CallCommon) (ast.Expr, int, error) {
+	anonFuncName, err := fc.getAnonFunctionName(val)
+	if err != nil {
+		return nil, 0, err
+	}
+	if anonFuncName != nil {
+		return anonFuncName, 0, nil
+	}
+	thunkCall, err := fc.getThunkMethodCall(val)
+	if err != nil || thunkCall != nil {
+		return thunkCall, 0, err
+	}
+
+	name := ast.NewIdent(val.Name())
+	var funcExpr ast.Expr = name
+	argsOffset := 0
+	if val.Signature.Recv() != nil {
+		if call != nil {
+			recvExpr, err := fc.convertSsaValue(call.Args[0])
+			if err != nil {
+				return nil, 0, err
+			}
+			funcExpr = ah.SelectExpr(recvExpr, name)
+			argsOffset = 1
+		}
+	} else if pkg := functionPackage(val); pkg != nil {
+		if pkgIdent := fc.importNameResolver(pkg); pkgIdent != nil {
+			funcExpr = ah.SelectExpr(pkgIdent, name)
+		}
+	}
+	if typeArgs := val.TypeArgs(); len(typeArgs) > 0 {
+		// Generic functions and methods are called in a monomorphic view (e.g.
+		// "someMethod[int string]"), so to get the original name, delete
+		// everything starting from "[" inclusive.
+		name.Name, _, _ = strings.Cut(name.Name, "[")
+		if val.Signature.Recv() == nil {
+			// For better readability of generated code and to avoid ambiguities,
+			// we explicitly specify generic function types (e.g.
+			// "someFunc[int, string](0, "str")"). A method call cannot be
+			// instantiated and does not need the list: the receiver's type
+			// already determines the type arguments, and indexing a selected
+			// method is invalid Go.
+			indexed := &ast.IndexListExpr{X: funcExpr}
+			for _, typArg := range typeArgs {
+				typeExpr, err := fc.tc.Convert(typArg)
+				if err != nil {
+					return nil, 0, err
+				}
+				indexed.Indices = append(indexed.Indices, typeExpr)
+			}
+			funcExpr = indexed
+		}
+	}
+	return funcExpr, argsOffset, nil
+}
+
 func (fc *funcConverter) convertCall(callCommon ssa.CallCommon) (*ast.CallExpr, error) {
 	callExpr := &ast.CallExpr{}
 	argsOffset := 0
+	// A call's frame reports the opening parenthesis, so keep the original
+	// call position there for the source printer's line markers.
+	callExpr.Lparen = callCommon.Pos()
 
 	if !callCommon.IsInvoke() {
 		switch val := callCommon.Value.(type) {
 		case *ssa.Function:
-			anonFuncName, err := fc.getAnonFunctionName(val)
+			var err error
+			callExpr.Fun, argsOffset, err = fc.convertFunction(val, &callCommon)
 			if err != nil {
 				return nil, err
-			}
-			if anonFuncName != nil {
-				callExpr.Fun = anonFuncName
-				break
-			}
-
-			thunkCall, err := fc.getThunkMethodCall(val)
-			if err != nil {
-				return nil, err
-			}
-			if thunkCall != nil {
-				callExpr.Fun = thunkCall
-				break
-			}
-
-			hasRecv := val.Signature.Recv() != nil
-			methodName := ast.NewIdent(val.Name())
-			if hasRecv {
-				argsOffset = 1
-				recvExpr, err := fc.convertSsaValue(callCommon.Args[0])
-				if err != nil {
-					return nil, err
-				}
-				callExpr.Fun = ah.SelectExpr(recvExpr, methodName)
-			} else {
-				if val.Pkg != nil {
-					if pkgIdent := fc.importNameResolver(val.Pkg.Pkg); pkgIdent != nil {
-						callExpr.Fun = ah.SelectExpr(pkgIdent, methodName)
-						break
-					}
-				}
-				callExpr.Fun = methodName
-			}
-			if typeArgs := val.TypeArgs(); len(typeArgs) > 0 {
-				// Generic methods are called in a monomorphic view (e.g. "someMethod[int string]"),
-				// so to get the original name, delete everything starting from "[" inclusive.
-				methodName.Name, _, _ = strings.Cut(methodName.Name, "[")
-				genericCallExpr := &ast.IndexListExpr{
-					X: callExpr.Fun,
-				}
-
-				// For better readability of generated code and to avoid ambiguities,
-				// we explicitly specify generic method types (e.g. "someMethod[int, string](0, "str")")
-				for _, typArg := range typeArgs {
-					typeExpr, err := fc.tc.Convert(typArg)
-					if err != nil {
-						return nil, err
-					}
-					genericCallExpr.Indices = append(genericCallExpr.Indices, typeExpr)
-				}
-				callExpr.Fun = genericCallExpr
 			}
 		case *ssa.Builtin:
 			name := val.Name()
@@ -280,8 +427,14 @@ func (fc *funcConverter) convertCall(callCommon ssa.CallCommon) (*ast.CallExpr, 
 		callExpr.Fun = ah.SelectExpr(recvExpr, ast.NewIdent(callCommon.Method.Name()))
 	}
 
+	convertArg := fc.convertAssignable
+	if _, builtin := callCommon.Value.(*ssa.Builtin); builtin {
+		// Built-ins can infer their result type from an argument. In
+		// particular, append needs the slice type even for a nil slice.
+		convertArg = fc.convertSsaValue
+	}
 	for _, arg := range callCommon.Args[argsOffset:] {
-		argExpr, err := fc.convertSsaValue(arg)
+		argExpr, err := convertArg(arg)
 		if err != nil {
 			return nil, err
 		}
@@ -290,11 +443,33 @@ func (fc *funcConverter) convertCall(callCommon ssa.CallCommon) (*ast.CallExpr, 
 	if callCommon.Signature().Variadic() {
 		callExpr.Ellipsis = 1
 	}
+	// The compiler reports a call at the position of the callee expression,
+	// so the callee needs the original position as well. A function literal
+	// has no identifier of its own; setExprPos gives it its leading token.
+	setExprPos(callExpr.Fun, callCommon.Pos())
 	return callExpr, nil
 }
 
 func (fc *funcConverter) convertSsaValueNonExplicitNil(ssaValue ssa.Value) (ast.Expr, error) {
 	return fc.ssaValue(ssaValue, false)
+}
+
+// convertAssignable lets the destination type a constant when an explicit
+// conversion would substitute an incompatible type, such as interface{} for
+// an unexported integer type from another package.
+func (fc *funcConverter) convertAssignable(value ssa.Value) (ast.Expr, error) {
+	val, ok := value.(*ssa.Const)
+	if !ok || fc.tc.Writable(fc.pkg, value.Type()) {
+		return fc.convertSsaValue(value)
+	}
+	if val.Value == nil {
+		// ssaValue keeps the bare nil form and still writes a zero composite
+		// literal or a fresh allocation where those are the only valid forms.
+		return fc.ssaValue(value, false)
+	}
+	// Every constant other than nil has a basic underlying type, and Go
+	// converts an untyped literal to the target type.
+	return ah.ConstToAst(val.Value), nil
 }
 
 func (fc *funcConverter) convertSsaValue(ssaValue ssa.Value) (ast.Expr, error) {
@@ -345,43 +520,33 @@ func (fc *funcConverter) ssaValue(ssaValue ssa.Value, explicitNil bool) (expr as
 		}
 		return globalExpr, nil
 	case *ssa.Function:
-		anonFuncName, err := fc.getAnonFunctionName(val)
-		if err != nil {
-			return nil, err
-		}
-		if anonFuncName != nil {
-			return anonFuncName, nil
-		}
-
-		thunkCall, err := fc.getThunkMethodCall(val)
-		if err != nil {
-			return nil, err
-		}
-		if thunkCall != nil {
-			return thunkCall, nil
-		}
-
-		name := ast.NewIdent(val.Name())
-		if val.Signature.Recv() == nil && val.Pkg != nil {
-			if pkgIdent := fc.importNameResolver(val.Pkg.Pkg); pkgIdent != nil {
-				return ah.SelectExpr(pkgIdent, name), nil
-			}
-		}
-		return name, nil
+		expr, _, err := fc.convertFunction(val, nil)
+		return expr, err
 	case *ssa.Const:
 		var constExpr ast.Expr
 		if val.Value == nil {
-			// handle nil constant for non-pointer structs
-			typ := val.Type()
-			if _, ok := typ.(*types.Named); ok {
-				typ = typ.Underlying()
-			}
-			if _, ok := typ.(*types.Struct); ok {
+			// A zero value of a struct or array type is written as its empty
+			// composite literal. A nil conversion only type-checks for
+			// pointer, interface, slice, map and channel types, so printing
+			// an array zero value as nil did not compile.
+			if fc.zeroCompositeType(val.Type()) {
 				typExpr, err := fc.tc.Convert(val.Type())
 				if err != nil {
 					return nil, err
 				}
 				return &ast.CompositeLit{Type: typExpr}, nil
+			}
+
+			// A type parameter's type admits no nil conversion either, and its
+			// constraint is not a type that could be written as a composite
+			// literal. A fresh allocation of T type-checks for every type
+			// parameter and produces the same zero value.
+			if _, ok := types.Unalias(val.Type()).(*types.TypeParam); ok {
+				typExpr, err := fc.tc.Convert(val.Type())
+				if err != nil {
+					return nil, err
+				}
+				return &ast.StarExpr{X: ah.CallExprByName("new", typExpr)}, nil
 			}
 
 			constExpr = ast.NewIdent("nil")
@@ -410,16 +575,6 @@ func (fc *funcConverter) ssaValue(ssaValue ssa.Value, explicitNil bool) (expr as
 	}
 }
 
-type register interface {
-	Name() string
-	Referrers() *[]ssa.Instruction
-	Type() types.Type
-
-	String() string
-	Parent() *ssa.Function
-	Pos() token.Pos
-}
-
 func (fc *funcConverter) tupleVarName(val ssa.Value, idx int) string {
 	return fmt.Sprintf("%s_%d", fc.getVarName(val), idx)
 }
@@ -445,15 +600,451 @@ func (fc *funcConverter) tupleVarNameAndType(reg ssa.Value, idx int) (name strin
 	return
 }
 
+// declareTupleVar records a tuple element if subsequent instructions use it.
+func (fc *funcConverter) declareTupleVar(vars map[string]types.Type, value ssa.Value, index int) (string, bool) {
+	name, typ, hasRefs := fc.tupleVarNameAndType(value, index)
+	if hasRefs {
+		vars[name] = typ
+	}
+	return name, hasRefs
+}
+
+// commaOkAssign builds the two-value assignment of a comma-ok instruction,
+// recording the tuple variables which later instructions reference.
+func (fc *funcConverter) commaOkAssign(vars map[string]types.Type, instr ssa.Value, rhs ast.Expr) *ast.AssignStmt {
+	valName, _ := fc.declareTupleVar(vars, instr, 0)
+	okName, _ := fc.declareTupleVar(vars, instr, 1)
+	return &ast.AssignStmt{
+		Lhs: []ast.Expr{ast.NewIdent(valName), ast.NewIdent(okName)},
+		Tok: token.ASSIGN,
+		Rhs: []ast.Expr{rhs},
+	}
+}
+
 func isNilValue(value ssa.Value) bool {
 	constVal, ok := value.(*ssa.Const)
 	return ok && constVal.Value == nil
 }
 
+// foldableConst returns val as a constant of a basic numeric type. The type
+// checker of the generated source evaluates an operation on such a value
+// exactly, so the same operation may be rejected there although the original
+// program computes it at run time.
+func foldableConst(val ssa.Value) (*ssa.Const, bool) {
+	constVal, ok := val.(*ssa.Const)
+	if !ok || constVal.Value == nil {
+		return nil, false
+	}
+	basic, ok := constVal.Type().Underlying().(*types.Basic)
+	if !ok || basic.Info()&(types.IsInteger|types.IsFloat) == 0 {
+		return nil, false
+	}
+	if basic.Info()&types.IsUntyped != 0 {
+		return nil, false
+	}
+	return constVal, true
+}
+
+// constInt returns the value of a constant integer.
+func constInt(val ssa.Value) (int64, bool) {
+	constVal, ok := val.(*ssa.Const)
+	if !ok || constVal.Value == nil || constVal.Value.Kind() != constant.Int {
+		return 0, false
+	}
+	return constant.Int64Val(constVal.Value)
+}
+
+// foldsExactly reports whether a binary operation on two constants is folded
+// by the type checker, which rejects a result outside the operand type where
+// the original program wraps at run time.
+func foldsExactly(op token.Token) bool {
+	switch op {
+	case token.ADD, token.SUB, token.MUL, token.QUO, token.REM, token.SHL:
+		return true
+	}
+	return false
+}
+
+// integerRange returns the inclusive bounds of an integer type. The
+// platform-sized int and uint types use the narrower 32-bit range, so a value
+// which only fits on a 64-bit target is quoted as well.
+func integerRange(basic *types.Basic) (constant.Value, constant.Value) {
+	switch basic.Kind() {
+	case types.Int8:
+		return constant.MakeInt64(-1 << 7), constant.MakeInt64(1<<7 - 1)
+	case types.Int16:
+		return constant.MakeInt64(-1 << 15), constant.MakeInt64(1<<15 - 1)
+	case types.Int32:
+		return constant.MakeInt64(-1 << 31), constant.MakeInt64(1<<31 - 1)
+	case types.Int64:
+		return constant.MakeInt64(-1 << 63), constant.MakeInt64(1<<63 - 1)
+	case types.Int:
+		return constant.MakeInt64(-1 << 31), constant.MakeInt64(1<<31 - 1)
+	case types.Uint8:
+		return constant.MakeInt64(0), constant.MakeInt64(1<<8 - 1)
+	case types.Uint16:
+		return constant.MakeInt64(0), constant.MakeInt64(1<<16 - 1)
+	case types.Uint32:
+		return constant.MakeInt64(0), constant.MakeUint64(1<<32 - 1)
+	case types.Uint, types.Uintptr:
+		return constant.MakeInt64(0), constant.MakeUint64(1<<32 - 1)
+	case types.Uint64:
+		return constant.MakeInt64(0), constant.MakeUint64(1<<64 - 1)
+	}
+	return constant.MakeInt64(0), constant.MakeInt64(0)
+}
+
+// conversionRejects reports whether converting a numeric constant with this
+// value to typ is rejected by the type checker of the generated source,
+// although the runtime conversion of the same value truncates, wraps or rounds
+// it instead.
+func conversionRejects(val constant.Value, to types.Type) bool {
+	basic, ok := to.Underlying().(*types.Basic)
+	if !ok || val == nil {
+		return false
+	}
+	switch {
+	case basic.Info()&types.IsFloat != 0:
+		// Widening to float64 keeps the value of every integer and float32;
+		// a float32 destination rounds a float again or overflows.
+		return basic.Kind() != types.Float64
+	case basic.Info()&types.IsInteger != 0:
+		if val.Kind() == constant.Float {
+			// A fractional value never reaches here in valid source, and an
+			// integral one converts like the integer it is.
+			val = constant.ToInt(val)
+		}
+		if val.Kind() != constant.Int {
+			return false
+		}
+		low, high := integerRange(basic)
+		return !constant.Compare(val, token.GEQ, low) || !constant.Compare(val, token.LEQ, high)
+	}
+	return false
+}
+
+// fixedLength returns the length of an array or a constant string, whose
+// constant index and slice bounds the type checker checks. Slices and maps have
+// no length that is known at compile time.
+func fixedLength(val ssa.Value) (int64, bool) {
+	if constVal, ok := val.(*ssa.Const); ok && constVal.Value != nil && constVal.Value.Kind() == constant.String {
+		return int64(len(constant.StringVal(constVal.Value))), true
+	}
+	typ := val.Type()
+	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
+		typ = ptr.Elem()
+	}
+	if array, ok := typ.Underlying().(*types.Array); ok {
+		return array.Len(), true
+	}
+	return 0, false
+}
+
+// indexFolds reports whether the type checker rejects the constant index of an
+// index expression, so the bounds check has to happen at run time.
+func indexFolds(indexed, index ssa.Value) bool {
+	i, ok := constInt(index)
+	if !ok {
+		return false
+	}
+	if i < 0 {
+		return true
+	}
+	length, ok := fixedLength(indexed)
+	return ok && i >= length
+}
+
+// sliceBoundsFold reports whether the type checker rejects the constant bounds
+// of a slice expression, which has to be an out of range check at run time.
+func sliceBoundsFold(instr *ssa.Slice) bool {
+	bounds := []ssa.Value{instr.Low, instr.High, instr.Max}
+	values := make([]int64, len(bounds))
+	known := make([]bool, len(bounds))
+	for i, bound := range bounds {
+		if bound != nil {
+			values[i], known[i] = constInt(bound)
+		}
+	}
+	for i, value := range values {
+		if known[i] && value < 0 {
+			return true
+		}
+	}
+	// The type checker rejects a decreasing order of constant bounds.
+	low, high, max := values[0], values[1], values[2]
+	if known[0] && known[1] && low > high {
+		return true
+	}
+	if known[1] && known[2] && high > max {
+		return true
+	}
+	if known[0] && known[2] && low > max {
+		return true
+	}
+	if length, ok := fixedLength(instr.X); ok {
+		for i, value := range values {
+			if known[i] && value > length {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// constOperand renders val, quoting a constant in a variable declared in the
+// current block. The generated source is type checked again, and a constant
+// expression whose exact value leaves the operand type is rejected there,
+// although the original program wraps, truncates or bounds-checks at run time.
+func (fc *funcConverter) constOperand(val ssa.Value) (ast.Expr, error) {
+	constVal, ok := foldableConst(val)
+	if !ok {
+		return fc.convertSsaValueNonExplicitNil(val)
+	}
+	if name, ok := fc.constVars[constVal]; ok {
+		return ast.NewIdent(name), nil
+	}
+	expr, err := fc.ssaValue(constVal, false)
+	if err != nil {
+		return nil, err
+	}
+	name := fc.getVarName(constVal)
+	fc.constVars[constVal] = name
+	fc.preStmts = append(fc.preStmts, ah.AssignDefineStmt(ast.NewIdent(name), expr))
+	return ast.NewIdent(name), nil
+}
+
+// binOpOperands renders the operands of a binary operation. An operation on two
+// constants would be a constant expression in the generated source, so both
+// operands are quoted in variables to keep it a run-time operation.
+func (fc *funcConverter) binOpOperands(instr *ssa.BinOp) (ast.Expr, ast.Expr, error) {
+	_, xConst := foldableConst(instr.X)
+	_, yConst := foldableConst(instr.Y)
+	if xConst && yConst && foldsExactly(instr.Op) {
+		xExpr, err := fc.constOperand(instr.X)
+		if err != nil {
+			return nil, nil, err
+		}
+		yExpr, err := fc.constOperand(instr.Y)
+		if err != nil {
+			return nil, nil, err
+		}
+		return xExpr, yExpr, nil
+	}
+	xExpr, err := fc.convertSsaValueNonExplicitNil(instr.X)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Handle special case: if nil == nil
+	if isNilValue(instr.X) && isNilValue(instr.Y) {
+		yExpr, err := fc.convertSsaValue(instr.Y)
+		return xExpr, yExpr, err
+	}
+	yExpr, err := fc.convertSsaValueNonExplicitNil(instr.Y)
+	return xExpr, yExpr, err
+}
+
+// unOpOperand renders the operand of a unary operation, quoting a negated
+// constant in a variable because negating the smallest value of a signed type
+// is a run-time operation that a constant expression rejects.
+func (fc *funcConverter) unOpOperand(instr *ssa.UnOp) (ast.Expr, error) {
+	if instr.Op == token.SUB {
+		if _, ok := foldableConst(instr.X); ok {
+			return fc.constOperand(instr.X)
+		}
+	}
+	return fc.convertSsaValue(instr.X)
+}
+
+// conversionOperand renders the operand of a conversion, quoting a constant
+// whose value the destination type cannot hold.
+func (fc *funcConverter) conversionOperand(val ssa.Value, typ types.Type) (ast.Expr, error) {
+	if constVal, ok := foldableConst(val); ok && conversionRejects(constVal.Value, typ) {
+		return fc.constOperand(val)
+	}
+	return fc.convertSsaValue(val)
+}
+
+// indexOperand renders the index of an index expression, quoting a constant
+// index that the type checker rejects.
+func (fc *funcConverter) indexOperand(indexed, index ssa.Value) (ast.Expr, error) {
+	if indexFolds(indexed, index) {
+		return fc.constOperand(index)
+	}
+	return fc.convertAssignable(index)
+}
+
+// sliceOperand renders a slice bound, quoting a constant bound that the type
+// checker rejects.
+func (fc *funcConverter) sliceOperand(instr *ssa.Slice, bound ssa.Value) (ast.Expr, error) {
+	if bound != nil && sliceBoundsFold(instr) {
+		return fc.constOperand(bound)
+	}
+	if bound == nil {
+		return nil, nil
+	}
+	return fc.convertSsaValue(bound)
+}
+
+// zeroCompositeType reports whether a nil constant of typ is written as an
+// empty composite literal rather than as nil. Struct and array types have a
+// composite literal form, but a named type of another package which is not
+// exported is emitted as an emulated interface, which does not.
+func (fc *funcConverter) zeroCompositeType(typ types.Type) bool {
+	switch typ.Underlying().(type) {
+	case *types.Struct:
+		return true
+	case *types.Array:
+		named, ok := types.Unalias(typ).(*types.Named)
+		if !ok {
+			return true
+		}
+		// A named type declared in a local scope is written as its
+		// underlying type, so it keeps a composite literal form.
+		if obj := named.Obj(); obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
+			return true
+		}
+		return fc.tc.canName(typ)
+	}
+	return false
+}
+
+// crossBlockVarUses reports, for every declared variable name, how the values
+// assigned to it are used. A declaration is shared by all values of one type,
+// so the information only decides the substitute for a group whose values are
+// used consistently.
+func (fc *funcConverter) crossBlockVarUses() map[string]VarUses {
+	uses := make(map[string]VarUses, len(fc.valueNameMap))
+	for val, name := range fc.valueNameMap {
+		refs := val.Referrers()
+		if refs == nil {
+			continue
+		}
+		classified := false
+		var valUses VarUses
+		for _, ref := range *refs {
+			switch classifyVarUse(ref, val) {
+			case useMethodSet:
+				valUses.MethodSet = true
+				classified = true
+			case useGenericMethod:
+				valUses.MethodSet = true
+				valUses.GenericMethod = true
+				classified = true
+			case useStructural:
+				valUses.Concrete = true
+				valUses.Structural = true
+				classified = true
+			case useConcrete:
+				valUses.Concrete = true
+				classified = true
+			}
+		}
+		if !classified {
+			continue
+		}
+		// A value can share its name with the values of other blocks through a
+		// phi, so the uses accumulate rather than replace each other.
+		prev := uses[name]
+		uses[name] = VarUses{
+			MethodSet:     prev.MethodSet || valUses.MethodSet,
+			Concrete:      prev.Concrete || valUses.Concrete,
+			Structural:    prev.Structural || valUses.Structural,
+			GenericMethod: prev.GenericMethod || valUses.GenericMethod,
+		}
+	}
+	return uses
+}
+
+// varUseKind is how one instruction uses a cross-block value.
+type varUseKind int
+
+const (
+	// useNone does not constrain the declaration, because the instruction only
+	// moves the value to where its uses are collected again.
+	useNone varUseKind = iota
+	// useMethodSet needs the value's method set, which only the emulated
+	// interface of an unexported type of another package keeps.
+	useMethodSet
+	// useGenericMethod calls a method with type parameters of its own, which no
+	// interface method can declare.
+	useGenericMethod
+	// useStructural needs the value's structure, which the emulated interface
+	// replaces: its length, elements, fields, or the range it spans.
+	useStructural
+	// useConcrete needs the value's own or underlying type, which the
+	// emulated interface replaces.
+	useConcrete
+)
+
+// classifyVarUse reports how ref uses val.
+func classifyVarUse(ref ssa.Instruction, val ssa.Value) varUseKind {
+	switch ref := ref.(type) {
+	case *ssa.Phi:
+		// The phi carries the uses of its own result; an edge value's only use
+		// being the phi says nothing about what the value has to support.
+		return useNone
+	case *ssa.DebugRef:
+		return useNone
+	case *ssa.Call:
+		return classifyCallUse(ref.Common(), val)
+	case *ssa.Defer:
+		return classifyCallUse(ref.Common(), val)
+	case *ssa.Go:
+		return classifyCallUse(ref.Common(), val)
+	case *ssa.MakeInterface:
+		// Converting the value to an interface of its methods is the same
+		// restriction as calling one of them, and the underlying type would
+		// additionally change the dynamic type the conversion stores.
+		return useMethodSet
+	case *ssa.ChangeInterface, *ssa.MakeClosure:
+		return useMethodSet
+	case *ssa.Index, *ssa.IndexAddr, *ssa.Slice, *ssa.Range, *ssa.Lookup,
+		*ssa.Field, *ssa.FieldAddr:
+		// Reading an element, a field or a sub-slice, or ranging over the
+		// value, needs its structure; an interface value has none.
+		return useStructural
+	}
+	return useConcrete
+}
+
+// classifyCallUse reports whether a call, defer or go instruction uses val as
+// the receiver of a method call. Only an interface method call carries
+// CallCommon.Method; a call of a concrete method is a call of the method's
+// *ssa.Function, which is recognisable by its receiver.
+func classifyCallUse(call *ssa.CallCommon, val ssa.Value) varUseKind {
+	if builtin, ok := call.Value.(*ssa.Builtin); ok {
+		// These builtins read the value's structure in any argument position,
+		// and the emulated interface has none of it.
+		switch builtin.Name() {
+		case "len", "cap", "append", "copy", "delete", "clear":
+			for _, arg := range call.Args {
+				if arg == val {
+					return useStructural
+				}
+			}
+		}
+	}
+	if len(call.Args) == 0 || call.Args[0] != val {
+		return useConcrete
+	}
+	if call.Method != nil {
+		return useMethodSet
+	}
+	if fn, ok := call.Value.(*ssa.Function); ok && fn.Signature.Recv() != nil {
+		if method, ok := fn.Object().(*types.Func); ok && isGenericMethod(method) {
+			return useGenericMethod
+		}
+		return useMethodSet
+	}
+	return useConcrete
+}
+
 func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock, astBlock *AstBlock) error {
 	astBlock.HasRefs = len(ssaBlock.Preds) != 0
+	fc.preStmts = nil
+	fc.constVars = make(map[*ssa.Const]string)
 
-	defineTypedVar := func(r register, typ types.Type, expr ast.Expr) ast.Stmt {
+	defineTypedVar := func(r ssa.Value, typ types.Type, expr ast.Expr) ast.Stmt {
 		if isVoidType(typ) {
 			return &ast.ExprStmt{X: expr}
 		}
@@ -498,10 +1089,11 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 		}
 		return assignStmt
 	}
-	defineVar := func(r register, expr ast.Expr) ast.Stmt {
+	defineVar := func(r ssa.Value, expr ast.Expr) ast.Stmt {
 		return defineTypedVar(r, r.Type(), expr)
 	}
 
+	var operands [2]*ssa.Value
 	for _, instr := range ssaBlock.Instrs[:len(ssaBlock.Instrs)-1] {
 		if instr == MarkerInstr {
 			if fc.markerInstrCallback == nil {
@@ -515,6 +1107,15 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 		switch instr := instr.(type) {
 		case *ssa.Alloc:
 			varType := instr.Type().Underlying().(*types.Pointer).Elem()
+			// The allocation's element type is the type of the variable that
+			// stands for it, so it has to be written as itself. Convert would
+			// otherwise substitute the emulated interface of an unexported
+			// type of another package, and the generated file then either
+			// fails its own typecheck or reports an unrelated error on a
+			// variable the user never wrote.
+			if !fc.tc.writesExact(varType) {
+				return fmt.Errorf("variable %s: type %s: %w", fc.getVarName(instr), varType, ErrUnwritableVarType)
+			}
 			varExpr, err := fc.tc.Convert(varType)
 			if err != nil {
 				return err
@@ -526,18 +1127,7 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 				stmt = defineVar(instr, ah.CallExprByName("new", varExpr))
 			}
 		case *ssa.BinOp:
-			xExpr, err := fc.convertSsaValueNonExplicitNil(instr.X)
-			if err != nil {
-				return err
-			}
-
-			var yExpr ast.Expr
-			// Handle special case: if nil == nil
-			if isNilValue(instr.X) && isNilValue(instr.Y) {
-				yExpr, err = fc.convertSsaValue(instr.Y)
-			} else {
-				yExpr, err = fc.convertSsaValueNonExplicitNil(instr.Y)
-			}
+			xExpr, yExpr, err := fc.binOpOperands(instr)
 			if err != nil {
 				return err
 			}
@@ -553,30 +1143,19 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 				return err
 			}
 			stmt = defineVar(instr, callFunExpr)
-		case *ssa.ChangeInterface:
-			castExpr, err := fc.castCallExpr(instr.Type(), instr.X)
+		case *ssa.ChangeInterface, *ssa.ChangeType, *ssa.Convert, *ssa.MultiConvert, *ssa.MakeInterface, *ssa.SliceToArrayPointer:
+			// All conversion instructions have one operand and produce a value.
+			value := instr.(ssa.Value)
+			operand := *instr.Operands(operands[:0])[0]
+			operandExpr, err := fc.conversionOperand(operand, value.Type())
 			if err != nil {
 				return err
 			}
-			stmt = defineVar(instr, castExpr)
-		case *ssa.ChangeType:
-			castExpr, err := fc.castCallExpr(instr.Type(), instr.X)
+			castExpr, err := fc.castCallExpr(value.Type(), operandExpr)
 			if err != nil {
 				return err
 			}
-			stmt = defineVar(instr, castExpr)
-		case *ssa.Convert:
-			castExpr, err := fc.castCallExpr(instr.Type(), instr.X)
-			if err != nil {
-				return err
-			}
-			stmt = defineVar(instr, castExpr)
-		case *ssa.MultiConvert:
-			castExpr, err := fc.castCallExpr(instr.Type(), instr.X)
-			if err != nil {
-				return err
-			}
-			stmt = defineVar(instr, castExpr)
+			stmt = defineVar(value, castExpr)
 		case *ssa.Defer:
 			callExpr, err := fc.convertCall(instr.Call)
 			if err != nil {
@@ -630,132 +1209,63 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 				return err
 			}
 			stmt = &ast.GoStmt{Call: callExpr}
-		case *ssa.Index:
-			xExpr, err := fc.convertSsaValue(instr.X)
+		case *ssa.Index, *ssa.IndexAddr, *ssa.Lookup:
+			args := instr.Operands(operands[:0])
+			xExpr, err := fc.convertSsaValue(*args[0])
 			if err != nil {
 				return err
 			}
-			indexExpr, err := fc.convertSsaValue(instr.Index)
+			indexExpr, err := fc.indexOperand(*args[0], *args[1])
 			if err != nil {
 				return err
 			}
-			stmt = defineVar(instr, ah.IndexExprByExpr(xExpr, indexExpr))
-		case *ssa.IndexAddr:
-			xExpr, err := fc.convertSsaValue(instr.X)
-			if err != nil {
-				return err
+			var indexed ast.Expr = ah.IndexExprByExpr(xExpr, indexExpr)
+			if _, address := instr.(*ssa.IndexAddr); address {
+				indexed = &ast.UnaryExpr{Op: token.AND, X: indexed}
 			}
-			indexExpr, err := fc.convertSsaValue(instr.Index)
-			if err != nil {
-				return err
-			}
-			stmt = defineVar(instr, &ast.UnaryExpr{Op: token.AND, X: ah.IndexExprByExpr(xExpr, indexExpr)})
-		case *ssa.Lookup:
-			mapExpr, err := fc.convertSsaValue(instr.X)
-			if err != nil {
-				return err
-			}
-
-			indexExpr, err := fc.convertSsaValue(instr.Index)
-			if err != nil {
-				return err
-			}
-
-			mapIndexExpr := ah.IndexExprByExpr(mapExpr, indexExpr)
-			if instr.CommaOk {
-				valName, valType, valHasRefs := fc.tupleVarNameAndType(instr, 0)
-				okName, okType, okHasRefs := fc.tupleVarNameAndType(instr, 1)
-
-				if valHasRefs {
-					astFunc.Vars[valName] = valType
-				}
-				if okHasRefs {
-					astFunc.Vars[okName] = okType
-				}
-
-				stmt = &ast.AssignStmt{
-					Lhs: []ast.Expr{ast.NewIdent(valName), ast.NewIdent(okName)},
-					Tok: token.ASSIGN,
-					Rhs: []ast.Expr{mapIndexExpr},
-				}
+			if lookup, ok := instr.(*ssa.Lookup); ok && lookup.CommaOk {
+				stmt = fc.commaOkAssign(astFunc.Vars, lookup, indexed)
 			} else {
-				stmt = defineVar(instr, mapIndexExpr)
+				stmt = defineVar(instr.(ssa.Value), indexed)
 			}
-		case *ssa.MakeChan:
-			chanExpr, err := fc.tc.Convert(instr.Type())
+		case *ssa.MakeChan, *ssa.MakeMap, *ssa.MakeSlice:
+			value := instr.(ssa.Value)
+			typeExpr, err := fc.tc.Convert(value.Type())
 			if err != nil {
 				return err
 			}
-			makeExpr := ah.CallExprByName("make", chanExpr)
-			if instr.Size != nil {
-				reserveExpr, err := fc.convertSsaValue(instr.Size)
+			makeExpr := ah.CallExprByName("make", typeExpr)
+			args := instr.Operands(operands[:0])
+			// A channel size or map reservation is optional; both slice bounds are required.
+			if len(args) == 1 && *args[0] == nil {
+				args = nil
+			}
+			for _, arg := range args {
+				argExpr, err := fc.convertSsaValue(*arg)
 				if err != nil {
 					return err
 				}
-				makeExpr.Args = append(makeExpr.Args, reserveExpr)
+				makeExpr.Args = append(makeExpr.Args, argExpr)
 			}
-			stmt = defineVar(instr, makeExpr)
-		case *ssa.MakeInterface:
-			castExpr, err := fc.castCallExpr(instr.Type(), instr.X)
-			if err != nil {
-				return err
-			}
-			stmt = defineVar(instr, castExpr)
-		case *ssa.MakeMap:
-			mapExpr, err := fc.tc.Convert(instr.Type())
-			if err != nil {
-				return err
-			}
-			makeExpr := ah.CallExprByName("make", mapExpr)
-			if instr.Reserve != nil {
-				reserveExpr, err := fc.convertSsaValue(instr.Reserve)
-				if err != nil {
-					return err
-				}
-				makeExpr.Args = append(makeExpr.Args, reserveExpr)
-			}
-			stmt = defineVar(instr, makeExpr)
-		case *ssa.MakeSlice:
-			sliceExpr, err := fc.tc.Convert(instr.Type())
-			if err != nil {
-				return err
-			}
-			lenExpr, err := fc.convertSsaValue(instr.Len)
-			if err != nil {
-				return err
-			}
-			capExpr, err := fc.convertSsaValue(instr.Cap)
-			if err != nil {
-				return err
-			}
-			stmt = defineVar(instr, ah.CallExprByName("make", sliceExpr, lenExpr, capExpr))
+			stmt = defineVar(value, makeExpr)
 		case *ssa.MapUpdate:
 			mapExpr, err := fc.convertSsaValue(instr.Map)
 			if err != nil {
 				return err
 			}
-			keyExpr, err := fc.convertSsaValue(instr.Key)
+			keyExpr, err := fc.convertAssignable(instr.Key)
 			if err != nil {
 				return err
 			}
-			valueExpr, err := fc.convertSsaValue(instr.Value)
+			valueExpr, err := fc.convertAssignable(instr.Value)
 			if err != nil {
 				return err
 			}
 			stmt = ah.AssignStmt(ah.IndexExprByExpr(mapExpr, keyExpr), valueExpr)
 		case *ssa.Next:
-			okName, okType, okHasRefs := fc.tupleVarNameAndType(instr, 0)
-			keyName, keyType, keyHasRefs := fc.tupleVarNameAndType(instr, 1)
-			valName, valType, valHasRefs := fc.tupleVarNameAndType(instr, 2)
-			if okHasRefs {
-				astFunc.Vars[okName] = okType
-			}
-			if keyHasRefs {
-				astFunc.Vars[keyName] = keyType
-			}
-			if valHasRefs {
-				astFunc.Vars[valName] = valType
-			}
+			okName, _ := fc.declareTupleVar(astFunc.Vars, instr, 0)
+			keyName, _ := fc.declareTupleVar(astFunc.Vars, instr, 1)
+			valName, _ := fc.declareTupleVar(astFunc.Vars, instr, 2)
 
 			if instr.IsString {
 				runeIdxName := fc.tupleVarName(instr.Iter, 0)
@@ -841,14 +1351,8 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 		case *ssa.Select:
 			const reservedTupleIdx = 2
 
-			indexName, indexType, indexHasRefs := fc.tupleVarNameAndType(instr, 0)
-			okName, okType, okHasRefs := fc.tupleVarNameAndType(instr, 1)
-			if indexHasRefs {
-				astFunc.Vars[indexName] = indexType
-			}
-			if okHasRefs {
-				astFunc.Vars[okName] = okType
-			}
+			indexName, _ := fc.declareTupleVar(astFunc.Vars, instr, 0)
+			okName, okHasRefs := fc.declareTupleVar(astFunc.Vars, instr, 1)
 
 			var stmts []ast.Stmt
 
@@ -868,10 +1372,7 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 					}
 					commStmt = &ast.SendStmt{Chan: chanExpr, Value: valueExpr}
 				case types.RecvOnly:
-					valName, valType, valHasRefs := fc.tupleVarNameAndType(instr, reservedTupleIdx+recvIndex)
-					if valHasRefs {
-						astFunc.Vars[valName] = valType
-					}
+					valName, _ := fc.declareTupleVar(astFunc.Vars, instr, reservedTupleIdx+recvIndex)
 					recvExpr := &ast.UnaryExpr{Op: token.ARROW, X: chanExpr}
 					if okHasRefs {
 						commStmt = &ast.AssignStmt{
@@ -905,7 +1406,7 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			if err != nil {
 				return err
 			}
-			valExpr, err := fc.convertSsaValue(instr.X)
+			valExpr, err := fc.convertAssignable(instr.X)
 			if err != nil {
 				return err
 			}
@@ -920,40 +1421,44 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			}
 			sliceExpr := &ast.SliceExpr{X: valExpr}
 			if instr.Low != nil {
-				sliceExpr.Low, err = fc.convertSsaValue(instr.Low)
+				sliceExpr.Low, err = fc.sliceOperand(instr, instr.Low)
 				if err != nil {
 					return err
 				}
 			}
 			if instr.High != nil {
-				sliceExpr.High, err = fc.convertSsaValue(instr.High)
+				sliceExpr.High, err = fc.sliceOperand(instr, instr.High)
 				if err != nil {
 					return err
 				}
 			}
 			if instr.Max != nil {
-				sliceExpr.Max, err = fc.convertSsaValue(instr.Max)
+				sliceExpr.Max, err = fc.sliceOperand(instr, instr.Max)
 				if err != nil {
 					return err
 				}
 			}
-			stmt = defineVar(instr, sliceExpr)
-		case *ssa.SliceToArrayPointer:
-			castExpr, err := fc.tc.Convert(instr.Type())
-			if err != nil {
-				return err
+			// Slicing an array, or a slice of another named type, yields the
+			// unnamed element slice type, while the instruction keeps its own
+			// named type. Convert back so method calls and interface
+			// conversions on the value keep typechecking. Slicing an
+			// instruction whose type cannot be named, such as an unexported
+			// type of another package, keeps the unnamed type.
+			var sliceValue ast.Expr = sliceExpr
+			if fc.tc.canName(instr.Type()) {
+				typeExpr, err := fc.tc.Convert(instr.Type())
+				if err != nil {
+					return err
+				}
+				sliceValue = ah.CallExpr(&ast.ParenExpr{X: typeExpr}, sliceExpr)
 			}
-			xExpr, err := fc.convertSsaValue(instr.X)
-			if err != nil {
-				return err
-			}
-			stmt = defineVar(instr, ah.CallExpr(&ast.ParenExpr{X: castExpr}, xExpr))
+			stmt = defineVar(instr, sliceValue)
 		case *ssa.Store:
 			addrExpr, err := fc.convertSsaValue(instr.Addr)
 			if err != nil {
 				return err
 			}
-			valExpr, err := fc.convertSsaValue(instr.Val)
+			valExpr, err := fc.convertAssignable(instr.Val)
 			if err != nil {
 				return err
 			}
@@ -969,26 +1474,14 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 				return err
 			}
 
+			typeAssertExpr := &ast.TypeAssertExpr{X: valExpr, Type: assertTypeExpr}
 			if instr.CommaOk {
-				valName, valType, valHasRefs := fc.tupleVarNameAndType(instr, 0)
-				okName, okType, okHasRefs := fc.tupleVarNameAndType(instr, 1)
-				if valHasRefs {
-					astFunc.Vars[valName] = valType
-				}
-				if okHasRefs {
-					astFunc.Vars[okName] = okType
-				}
-
-				stmt = &ast.AssignStmt{
-					Lhs: []ast.Expr{ast.NewIdent(valName), ast.NewIdent(okName)},
-					Tok: token.ASSIGN,
-					Rhs: []ast.Expr{&ast.TypeAssertExpr{X: valExpr, Type: assertTypeExpr}},
-				}
+				stmt = fc.commaOkAssign(astFunc.Vars, instr, typeAssertExpr)
 			} else {
-				stmt = defineVar(instr, &ast.TypeAssertExpr{X: valExpr, Type: assertTypeExpr})
+				stmt = defineVar(instr, typeAssertExpr)
 			}
 		case *ssa.UnOp:
-			valExpr, err := fc.convertSsaValue(instr.X)
+			valExpr, err := fc.unOpOperand(instr)
 			if err != nil {
 				return err
 			}
@@ -997,23 +1490,10 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 					return fmt.Errorf("unary operator %q in %v: %w", instr.Op, instr, ErrUnsupported)
 				}
 
-				valName, valType, valHasRefs := fc.tupleVarNameAndType(instr, 0)
-				okName, okType, okHasRefs := fc.tupleVarNameAndType(instr, 1)
-				if valHasRefs {
-					astFunc.Vars[valName] = valType
-				}
-				if okHasRefs {
-					astFunc.Vars[okName] = okType
-				}
-
-				stmt = &ast.AssignStmt{
-					Lhs: []ast.Expr{ast.NewIdent(valName), ast.NewIdent(okName)},
-					Tok: token.ASSIGN,
-					Rhs: []ast.Expr{&ast.UnaryExpr{
-						Op: token.ARROW,
-						X:  valExpr,
-					}},
-				}
+				stmt = fc.commaOkAssign(astFunc.Vars, instr, &ast.UnaryExpr{
+					Op: token.ARROW,
+					X:  valExpr,
+				})
 			} else if instr.Op == token.MUL {
 				stmt = defineVar(instr, &ast.StarExpr{X: valExpr})
 			} else {
@@ -1058,8 +1538,17 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 		}
 
 		if stmt != nil {
+			setStmtPos(stmt, instr.Pos())
+			if len(fc.preStmts) > 0 {
+				astBlock.Body = append(astBlock.Body, fc.preStmts...)
+				fc.preStmts = nil
+			}
 			astBlock.Body = append(astBlock.Body, stmt)
 		}
+	}
+	if len(fc.preStmts) > 0 {
+		astBlock.Body = append(astBlock.Body, fc.preStmts...)
+		fc.preStmts = nil
 	}
 
 	exitInstr := ssaBlock.Instrs[len(ssaBlock.Instrs)-1]
@@ -1077,12 +1566,13 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 		}
 
 		astBlock.Exit = &ast.IfStmt{
+			If:   exit.Pos(),
 			Cond: condExpr,
 			Body: ah.BlockStmt(fc.gotoStmt(tblock)),
 			Else: ah.BlockStmt(fc.gotoStmt(fblock)),
 		}
 	case *ssa.Return:
-		exitStmt := &ast.ReturnStmt{}
+		exitStmt := &ast.ReturnStmt{Return: exit.Pos()}
 		for _, result := range exit.Results {
 			resultExpr, err := fc.convertSsaValue(result)
 			if err != nil {
@@ -1096,7 +1586,9 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 		if err != nil {
 			return err
 		}
-		astBlock.Exit = &ast.ExprStmt{X: ah.CallExprByName("panic", panicArgExpr)}
+		panicStmt := &ast.ExprStmt{X: ah.CallExprByName("panic", panicArgExpr)}
+		setStmtPos(panicStmt, exit.Pos())
+		astBlock.Exit = panicStmt
 	default:
 		return fmt.Errorf("exit instruction %v: %w", exit, ErrUnsupported)
 	}
@@ -1128,35 +1620,25 @@ func (fc *funcConverter) convertAnonFuncs(anonFuncs []*ssa.Function) ([]ast.Stmt
 		}
 		anonLit.Body = ah.BlockStmt(anonStmts...)
 
-		if len(anonFunc.FreeVars) == 0 {
-			stmts = append(stmts, &ast.AssignStmt{
-				Lhs: []ast.Expr{ast.NewIdent(fc.getAnonFuncName(i))},
-				Tok: token.DEFINE,
-				Rhs: []ast.Expr{anonLit},
-			})
-			continue
+		if len(anonFunc.FreeVars) > 0 {
+			var closureVars []*types.Var
+			for _, freeVar := range anonFunc.FreeVars {
+				closureVars = append(closureVars, types.NewVar(token.NoPos, nil, freeVar.Name(), freeVar.Type()))
+			}
+
+			makeClosureType := types.NewSignatureType(nil, nil, nil, types.NewTuple(closureVars...), types.NewTuple(
+				types.NewVar(token.NoPos, nil, "", anonFunc.Signature),
+			), false)
+
+			makeClosureLit, err := fc.convertSignatureToFuncLit(makeClosureType)
+			if err != nil {
+				return nil, err
+			}
+			makeClosureLit.Body = ah.BlockStmt(ah.ReturnStmt(anonLit))
+			anonLit = makeClosureLit
 		}
 
-		var closureVars []*types.Var
-		for _, freeVar := range anonFunc.FreeVars {
-			closureVars = append(closureVars, types.NewVar(token.NoPos, nil, freeVar.Name(), freeVar.Type()))
-		}
-
-		makeClosureType := types.NewSignatureType(nil, nil, nil, types.NewTuple(closureVars...), types.NewTuple(
-			types.NewVar(token.NoPos, nil, "", anonFunc.Signature),
-		), false)
-
-		makeClosureLit, err := fc.convertSignatureToFuncLit(makeClosureType)
-		if err != nil {
-			return nil, err
-		}
-		makeClosureLit.Body = ah.BlockStmt(&ast.ReturnStmt{Results: []ast.Expr{anonLit}})
-
-		stmts = append(stmts, &ast.AssignStmt{
-			Lhs: []ast.Expr{ast.NewIdent(fc.getAnonFuncName(i))},
-			Tok: token.DEFINE,
-			Rhs: []ast.Expr{makeClosureLit},
-		})
+		stmts = append(stmts, ah.AssignDefineStmt(ast.NewIdent(fc.getAnonFuncName(i)), anonLit))
 	}
 	return stmts, nil
 }
@@ -1240,11 +1722,34 @@ func (fc *funcConverter) convertToStmts(ssaFunc *ssa.Function) ([]ast.Stmt, erro
 			groupedVar[varType] = []string{varName}
 		}
 	}
+	usesByName := fc.crossBlockVarUses()
 	var specs []ast.Spec
 	for varType, varNames := range groupedVar {
-		typeExpr, err := fc.tc.Convert(varType)
+		uses := VarUses{}
+		anyKnown := false
+		for _, name := range varNames {
+			groupUses, ok := usesByName[name]
+			if !ok {
+				// The value's only uses flow into the declaration itself, so it
+				// says nothing about what the group has to support; the phi or
+				// the value the group is assigned from carries those uses.
+				continue
+			}
+			anyKnown = true
+			uses.MethodSet = uses.MethodSet || groupUses.MethodSet
+			uses.Concrete = uses.Concrete || groupUses.Concrete
+			uses.Structural = uses.Structural || groupUses.Structural
+			uses.GenericMethod = uses.GenericMethod || groupUses.GenericMethod
+		}
+		if !anyKnown {
+			// Without any classified use the group keeps the method set, which
+			// is the substitute that preserves the most of an unexported type
+			// of another package.
+			uses.MethodSet = true
+		}
+		typeExpr, err := fc.tc.ConvertVar(varType, uses)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("variable %s: %w", strings.Join(varNames, ", "), err)
 		}
 		spec := &ast.ValueSpec{
 			Type: typeExpr,

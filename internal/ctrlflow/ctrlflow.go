@@ -64,11 +64,7 @@ func (m directiveParamMap) StringSlice(name string) []string {
 		return nil
 	}
 
-	slice := strings.Split(rawVal, ",")
-	if len(slice) == 0 {
-		return nil
-	}
-	return slice
+	return strings.Split(rawVal, ",")
 }
 
 // parseDirective parses a "//garble:controlflow" comment and returns a map of directive parameters.
@@ -85,14 +81,68 @@ func parseDirective(comment string) (directiveParamMap, bool) {
 	}
 	m := make(map[string]string)
 	for _, v := range fields {
-		key, value, ok := strings.Cut(v, "=")
-		if ok {
-			m[key] = value
-		} else {
-			m[key] = ""
-		}
+		key, value, _ := strings.Cut(v, "=")
+		m[key] = value
 	}
 	return m, true
+}
+
+// usesRangeFuncDefer reports whether fn, or a function literal inside it, defers
+// inside a range-over-func loop body. go/ssa lowers such a loop with a synthetic
+// ssa:deferstack() call in the enclosing function and attaches the load of that
+// cell to the deferred call as its DeferStack operand, because the loop body runs
+// in a synthesized function. Neither the intrinsic call nor the operand has a
+// source spelling, and writing the defer back into the body would attach it to
+// that synthesized function instead of the enclosing frame, so the converted
+// program would run the deferred calls at the wrong time.
+func usesRangeFuncDefer(fn *ssa.Function) bool {
+	pending := []*ssa.Function{fn}
+	for len(pending) > 0 {
+		fn := pending[len(pending)-1]
+		pending = append(pending[:len(pending)-1], fn.AnonFuncs...)
+		for _, block := range fn.Blocks {
+			for _, instr := range block.Instrs {
+				switch instr := instr.(type) {
+				case *ssa.Defer:
+					// An ordinary defer's stack cell is lifted into registers and
+					// its operand cleared; a cell that escaped keeps the operand.
+					if instr.DeferStack != nil {
+						return true
+					}
+				case *ssa.Call:
+					if builtin, ok := instr.Call.Value.(*ssa.Builtin); ok && strings.HasPrefix(builtin.Name(), "ssa:") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// freshPrefixes extends each generated prefix past the longest run of
+// underscores that follows it in a user identifier. This keeps local names,
+// labels and import aliases distinct from the original declarations and uses.
+func freshPrefixes(files []*ast.File, pkg *types.Package, local, imp string) (string, string) {
+	avoid := func(name string) {
+		for _, prefix := range []*string{&local, &imp} {
+			if rest, ok := strings.CutPrefix(name, *prefix); ok {
+				n := len(rest) - len(strings.TrimLeft(rest, "_"))
+				*prefix += strings.Repeat("_", n+1)
+			}
+		}
+	}
+	for _, name := range pkg.Scope().Names() {
+		avoid(name)
+	}
+	for _, file := range files {
+		for node := range ast.Preorder(file) {
+			if id, ok := node.(*ast.Ident); ok {
+				avoid(id.Name)
+			}
+		}
+	}
+	return local, imp
 }
 
 // Obfuscate obfuscates control flow of all functions with directive using control flattening.
@@ -108,12 +158,20 @@ func parseDirective(comment string) (directiveParamMap, bool) {
 func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfRand *mathrand.Rand) (newFileName string, newFile *ast.File, affectedFiles []*ast.File, err error) {
 	var ssaFuncs []*ssa.Function
 	var ssaParams []directiveParamMap
+	funcConfig := ssa2ast.DefaultConfig()
+	var importNamePrefix string
 
 	for _, file := range files {
 		affected := false
 		for _, decl := range file.Decls {
 			funcDecl, ok := decl.(*ast.FuncDecl)
 			if !ok || funcDecl.Doc == nil {
+				continue
+			}
+			// A declaration without a body is implemented elsewhere, such as in
+			// assembly. It has no statements to convert, and it has to keep its
+			// signature and its missing body for that implementation to be used.
+			if funcDecl.Body == nil {
 				continue
 			}
 
@@ -128,7 +186,18 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 				if ssaFunc == nil {
 					panic("function exists in ast but not found in ssa")
 				}
+				// Such a function cannot be converted back to source without
+				// changing when its deferred calls run, so it keeps its original
+				// body instead of failing the build.
+				if usesRangeFuncDefer(ssaFunc) {
+					fmt.Fprintf(os.Stderr, "control flow obfuscation for %q is skipped: a defer inside a range-over-func loop body cannot be converted back to source\n", ssaFunc)
+					continue
+				}
 
+				// Scan once before removing any parameters, results or captures.
+				if len(ssaFuncs) == 0 {
+					funcConfig.NamePrefix, importNamePrefix = freshPrefixes(files, ssaPkg.Pkg, funcConfig.NamePrefix, importPrefix)
+				}
 				ssaFuncs = append(ssaFuncs, ssaFunc)
 				ssaParams = append(ssaParams, params)
 
@@ -161,7 +230,6 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 	}
 	fset.AddFile(mergedFileName, int(newFile.Package), 1) // required for correct printer output
 
-	funcConfig := ssa2ast.DefaultConfig()
 	imports := make(map[string]string)
 	funcConfig.ImportNameResolver = func(pkg *types.Package) *ast.Ident {
 		if pkg == nil || pkg.Path() == ssaPkg.Pkg.Path() {
@@ -170,7 +238,7 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 
 		name, ok := imports[pkg.Path()]
 		if !ok {
-			name = importPrefix + strconv.Itoa(len(imports))
+			name = importNamePrefix + strconv.Itoa(len(imports))
 			imports[pkg.Path()] = name
 			astutil.AddNamedImport(fset, newFile, name, pkg.Path())
 		}
@@ -204,7 +272,7 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 			return "", nil, nil, fmt.Errorf("controlflow directive on %s: %w", ssaFunc, err)
 		}
 		if trashBlockCount > 0 && trashGen == nil {
-			trashGen = newTrashGenerator(ssaPkg.Prog, funcConfig.ImportNameResolver, obfRand)
+			trashGen = newTrashGenerator(ssaPkg, funcConfig.ImportNameResolver, obfRand)
 		}
 
 		applyObfuscation := func(ssaFunc *ssa.Function) []dispatcherInfo {
@@ -264,7 +332,7 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 
 		astFunc, err := ssa2ast.Convert(ssaFunc, funcConfig)
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, fmt.Errorf("controlflow directive on %s: %w", ssaFunc, err)
 		}
 		if len(prologues) > 0 {
 			astFunc.Body.List = append(prologues, astFunc.Body.List...)

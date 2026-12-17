@@ -12,12 +12,8 @@ import (
 	"go/token"
 	"go/types"
 	"math/rand"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"slices"
 	"testing"
-
-	ah "mvdan.cc/garble/internal/asthelper"
 )
 
 func shuffleProbe(t *testing.T, seed int64, size int) (*ast.BlockStmt, *generatedNames, []*externalKey) {
@@ -63,11 +59,7 @@ func TestShuffleBoundedOperations(t *testing.T) {
 			if loops != 1 || indirect != 1 {
 				t.Errorf("seed %d size %d: want one operation loop and indexed indirect call; got %d, %d", seed, size, loops, indirect)
 			}
-			refs := 0
-			for _, key := range keys {
-				refs += key.refs
-			}
-			if refs == 0 {
+			if !slices.ContainsFunc(keys, (*externalKey).IsUsed) {
 				t.Fatal("missing external key dependencies")
 			}
 			counts = append(counts, count)
@@ -80,44 +72,7 @@ func TestShuffleBoundedOperations(t *testing.T) {
 }
 
 func TestShuffleOperationRoundTrip(t *testing.T) {
-	var source bytes.Buffer
-	source.WriteString("package main\nfunc main() {\n")
-	for _, seed := range []int64{1, 2, 3} {
-		for _, size := range []int{1, 8, 17, 255, 256, 257, MaxSize} {
-			body, names, keys := shuffleProbe(t, seed, size)
-			body.List = append(body.List, ah.ReturnStmt(names.ident("data")))
-			params := &ast.FieldList{}
-			var args []ast.Expr
-			for _, key := range keys {
-				params.List = append(params.List, ah.Field(key.Type(), key.Name()))
-				args = append(args, ah.UintLit(key.value))
-			}
-			source.WriteString("{ decode := func() []byte { return ")
-			if err := printer.Fprint(&source, token.NewFileSet(), ah.LambdaCall(params, ah.ByteSliceType(), body, args)); err != nil {
-				t.Fatal(err)
-			}
-			source.WriteString(" }; got := decode(); ")
-			fmt.Fprintf(&source, "if len(got) != %d || cap(got) != %d { panic(\"capacity\") }; ", size, size)
-			source.WriteString("for i, b := range got { if b != byte(i) { panic(\"contents\") } }; got[0] = 42; fresh := decode(); if got[0] != 42 || fresh[0] != 0 { panic(\"aliasing\") } }\n")
-		}
-	}
-	source.WriteString("}\n")
-	compileShuffleProbe(t, source.Bytes(), "")
-}
-
-func compileShuffleProbe(t *testing.T, source []byte, want string) {
-	t.Helper()
-	dir := t.TempDir()
-	src, bin := filepath.Join(dir, "main.go"), filepath.Join(dir, "probe.exe")
-	if err := os.WriteFile(src, source, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
-	if out, err := exec.Command(bin).CombinedOutput(); err != nil || string(out) != want {
-		t.Fatalf("run: %v\n%s", err, out)
-	}
+	testDecoderRoundTrip(t, shuffle{}, []int{1, 8, 17, 255, 256, 257, MaxSize})
 }
 
 func TestShuffleOperationForms(t *testing.T) {
@@ -135,19 +90,10 @@ func main() {
  if len(slice) != cap(slice) || len(*ptr) != cap(*ptr) || len(converted) != cap(converted) { panic("capacity") }
  println(str, string(slice), string(*ptr), string(array[:]), string(converted))
 }`, marker, []byte(marker), []byte(marker), array, marker)
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "probe.go", text, parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
-	}
 	info := &types.Info{Types: make(map[ast.Expr]types.TypeAndValue), Defs: make(map[*ast.Ident]types.Object), Uses: make(map[*ast.Ident]types.Object)}
-	if _, err := new(types.Config).Check("main", fset, []*ast.File{file}, info); err != nil {
-		t.Fatal(err)
-	}
-	previous := testPkgToObfuscatorMap
-	testPkgToObfuscatorMap = map[string]obfuscator{"main": shuffle{}}
-	defer func() { testPkgToObfuscatorMap = previous }()
-	Obfuscate(rand.New(rand.NewSource(123)), file, info, nil, nil, func(r *rand.Rand, base string) string { return fmt.Sprintf("hidden_%s_%d", base, r.Uint64()) })
+	file, fset := CheckSource(t, "main", "probe.go", text, parser.SkipObjectResolution, info)
+	useObfuscator(t, file.Name.Name, shuffle{})
+	Obfuscate(rand.New(rand.NewSource(123)), file, info, nil, nil, nil, func(r *rand.Rand, base string) string { return fmt.Sprintf("hidden_%s_%d", base, r.Uint64()) })
 	var source bytes.Buffer
 	if err := printer.Fprint(&source, fset, file); err != nil {
 		t.Fatal(err)
@@ -155,5 +101,5 @@ func main() {
 	if bytes.Contains(source.Bytes(), []byte(marker)) {
 		t.Fatal("plaintext literal survived")
 	}
-	compileShuffleProbe(t, source.Bytes(), marker+" "+marker+" "+marker+" "+marker+" "+marker+"\n")
+	buildAndRunProbe(t, source.Bytes(), marker+" "+marker+" "+marker+" "+marker+" "+marker+"\n")
 }

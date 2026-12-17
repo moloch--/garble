@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,10 +19,10 @@ func TestDecodersObfuscateGeneratedNames(t *testing.T) {
 		build func(*obfRand)
 	}{
 		{"string", func(r *obfRand) { obfuscateString(r, literal) }},
-		{"slice", func(r *obfRand) { obfuscateByteSlice(r, false, []byte(literal)) }},
-		{"slice pointer", func(r *obfRand) { obfuscateByteSlice(r, true, []byte(literal)) }},
-		{"array", func(r *obfRand) { obfuscateByteArray(r, false, []byte(literal), int64(len(literal))) }},
-		{"array pointer", func(r *obfRand) { obfuscateByteArray(r, true, []byte(literal), int64(len(literal))) }},
+		{"slice", func(r *obfRand) { obfuscateBytes(r, false, []byte(literal), 0) }},
+		{"slice pointer", func(r *obfRand) { obfuscateBytes(r, true, []byte(literal), 0) }},
+		{"array", func(r *obfRand) { obfuscateBytes(r, false, []byte(literal), int64(len(literal))) }},
+		{"array pointer", func(r *obfRand) { obfuscateBytes(r, true, []byte(literal), int64(len(literal))) }},
 	}
 	for _, obf := range Obfuscators {
 		for _, tc := range cases {
@@ -64,21 +65,12 @@ func init() { global += "init literal secret" }
 `
 	for _, obf := range Obfuscators {
 		t.Run(fmt.Sprintf("%T", obf), func(t *testing.T) {
-			fset := token.NewFileSet()
-			file, err := parser.ParseFile(fset, "owner.go", source, parser.SkipObjectResolution)
-			if err != nil {
-				t.Fatal(err)
-			}
-			previous := testPkgToObfuscatorMap
-			testPkgToObfuscatorMap = map[string]obfuscator{"main": obf}
-			defer func() { testPkgToObfuscatorMap = previous }()
 			info := &types.Info{Types: make(map[ast.Expr]types.TypeAndValue), Defs: make(map[*ast.Ident]types.Object), Uses: make(map[*ast.Ident]types.Object)}
-			if _, err := new(types.Config).Check("owners", fset, []*ast.File{file}, info); err != nil {
-				t.Fatal(err)
-			}
+			file, fset := CheckSource(t, "owners", "owner.go", source, parser.SkipObjectResolution, info)
+			useObfuscator(t, file.Name.Name, obf)
 			liftedNames := make(map[string]bool)
-			originalCount := len(file.Decls)
-			Obfuscate(rand.New(rand.NewSource(1)), file, info, nil, nil, func(r *rand.Rand, base string) string {
+			before := slices.Clone(file.Decls)
+			Obfuscate(rand.New(rand.NewSource(1)), file, info, nil, nil, nil, func(r *rand.Rand, base string) string {
 				if strings.HasPrefix(base, "literalDecoder") || strings.HasPrefix(base, "literalHelper") {
 					if liftedNames[base] {
 						t.Errorf("lifted function base name reused across owners: %s", base)
@@ -92,23 +84,26 @@ func init() { global += "init literal secret" }
 			if _, err := new(types.Config).Check("owners", fset, []*ast.File{file}, nil); err != nil {
 				t.Fatal(err)
 			}
+			orig, generated := SplitDecls(file, before)
 			decls := make(map[string]ast.Node)
 			var owners []*ast.FuncDecl
-			for i, decl := range file.Decls {
+			for _, decl := range orig {
+				if fn, ok := decl.(*ast.FuncDecl); ok {
+					owners = append(owners, fn)
+				}
+			}
+			for _, decl := range generated {
 				switch decl := decl.(type) {
 				case *ast.FuncDecl:
-					if i < originalCount {
-						owners = append(owners, decl)
-					} else {
-						decls[decl.Name.Name] = decl
-					}
+					decls[decl.Name.Name] = decl
 				case *ast.GenDecl:
-					if i >= originalCount && decl.Tok == token.VAR {
-						for _, spec := range decl.Specs {
-							spec := spec.(*ast.ValueSpec)
-							for _, name := range spec.Names {
-								decls[name.Name] = spec
-							}
+					if decl.Tok != token.VAR {
+						continue
+					}
+					for _, spec := range decl.Specs {
+						spec := spec.(*ast.ValueSpec)
+						for _, name := range spec.Names {
+							decls[name.Name] = spec
 						}
 					}
 				}

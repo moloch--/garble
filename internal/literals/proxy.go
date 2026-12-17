@@ -65,6 +65,7 @@ type proxyDispatcher struct {
 	// Keep the conversion helper within the same retention boundary as its decoders.
 	stringAdapter     ast.Expr
 	stringAdapterType *ast.FuncType
+	sharedDecoder     *sharedDecoder
 }
 
 func (d *proxyDispatcher) initialize(proxyRoot *proxyRoot, index int) {
@@ -108,7 +109,7 @@ func (d *proxyDispatcher) initialize(proxyRoot *proxyRoot, index int) {
 	for _, value := range proxyRoot.pending {
 		strct := proxyRoot.flattenStructs[d.rand.Intn(len(proxyRoot.flattenStructs))]
 		strct.values = append(strct.values, value)
-		path := buildPath(strct, value.name).(*ast.SelectorExpr)
+		path := buildPath(strct, value.name)
 		// The caller positioned the placeholder before this subtree existed.
 		// Preserve that site throughout the path so comments stay in place.
 		withPos(path.X, value.path.Sel.Pos())
@@ -124,18 +125,12 @@ func (d *proxyDispatcher) initialize(proxyRoot *proxyRoot, index int) {
 // buildPath creates an AST expression that represents a field access path
 // from the root of a nested struct hierarchy to a specific field.
 // Example: root.child.grandchild.fieldName
-func buildPath(strct *proxyStruct, valueName string) ast.Expr {
-	var stack []*proxyStruct
-	for s := strct; s != nil; s = s.parent {
-		stack = append(stack, s)
-	}
-
-	var expr ast.Expr = ast.NewIdent(stack[len(stack)-1].name)
-	for i := len(stack) - 2; i >= 0; i-- {
-		expr = &ast.SelectorExpr{
-			X:   expr,
-			Sel: ast.NewIdent(stack[i].name),
-		}
+func buildPath(strct *proxyStruct, valueName string) *ast.SelectorExpr {
+	var expr ast.Expr
+	if strct.parent == nil {
+		expr = ast.NewIdent(strct.name)
+	} else {
+		expr = buildPath(strct.parent, strct.name)
 	}
 
 	return &ast.SelectorExpr{
@@ -237,30 +232,59 @@ func (d *proxyDispatcher) junkValue() *proxyValue {
 	data := make([]byte, size)
 	d.rand.Read(data)
 
-	dummyDataExpr := &ast.CompositeLit{
-		Type: &ast.ArrayType{
-			Len: ah.IntLit(size),
-			Elt: ast.NewIdent("byte"),
-		},
-		Elts: ah.DataToArray(data).Elts,
-	}
 	return &proxyValue{
 		name: d.nameFunc(d.rand, "junkValue"),
-		typ: &ast.ArrayType{
-			Len: ah.IntLit(size),
-			Elt: ast.NewIdent("byte"),
-		},
-		val: dummyDataExpr,
+		typ:  ah.ByteArrayType(int64(size)),
+		val:  ah.DataToArray(data),
 	}
 }
 
 func (d *proxyDispatcher) AddToFile(file *ast.File) {
+	d.addToFile(file, false)
+}
+
+// pinGenerated positions generated code at pos so the printer cannot flush a
+// pending directive comment into it, and cannot read a position from a node
+// which has none.
+func pinGenerated(node ast.Node, pos token.Pos) {
+	if pos == token.NoPos {
+		return
+	}
+	withPos(node, pos)
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FieldList:
+			n.Opening, n.Closing = pos, pos
+		case *ast.KeyValueExpr:
+			n.Colon = pos
+		case *ast.FuncLit:
+			n.Type.Func = pos
+			n.Body.Lbrace, n.Body.Rbrace = pos, pos
+		}
+		return true
+	})
+}
+
+func (d *proxyDispatcher) addToFile(file *ast.File, local bool) {
 	if len(d.roots) == 0 {
 		return
 	}
 
 	for index, root := range d.roots {
 		d.initialize(root, index)
+		if local {
+			// Local type declarations cannot refer to later declarations.
+			var ordered []*proxyStruct
+			var visit func(*proxyStruct)
+			visit = func(s *proxyStruct) {
+				for _, child := range s.children {
+					visit(child)
+				}
+				ordered = append(ordered, s)
+			}
+			visit(root.root)
+			root.flattenStructs = ordered
+		}
 		for _, strct := range root.flattenStructs {
 			dummyCount := d.rand.Intn(maxJunkValueCount-minJunkValueCount+1) + minJunkValueCount
 			for range dummyCount {

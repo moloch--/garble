@@ -7,6 +7,7 @@ exec garble -literals build -o app$exe
 exec ./app$exe
 cmp stdout want.stdout
 ! binsubstr app$exe 'GARBLE_EMBED_STRING_SECRET_194' 'GARBLE_EMBED_BYTES_SECRET_194' 'GARBLE_FS_SECRET_194' 'GARBLE_RAW_PATTERN_SECRET_194'
+! binsubstr app$exe 'GARBLE_IGNORED_SEPARATOR_SECRET_194'
 
 [short] stop
 
@@ -14,6 +15,7 @@ go build -o app$exe
 exec ./app$exe
 cmp stdout want.stdout
 binsubstr app$exe 'GARBLE_EMBED_STRING_SECRET_194' 'GARBLE_EMBED_BYTES_SECRET_194' 'GARBLE_FS_SECRET_194' 'GARBLE_RAW_PATTERN_SECRET_194'
+! binsubstr app$exe 'GARBLE_IGNORED_SEPARATOR_SECRET_194'
 cd ..
 go build
 exec ./main$exe
@@ -91,9 +93,28 @@ var empty string
 //go:embed tiny.txt
 var tiny []byte
 
+// cmd/go collects the patterns of these two directives through
+// go/ast.ParseDirective, which accepts any Unicode space after the name, while
+// cmd/compile only reads "//go:embed" and "//go:embed ". So the files reach the
+// embedcfg although the compiler ignores the directives and leaves both
+// variables empty, exactly as in a plain build. The separators are a tab and a
+// no-break space on purpose: if a formatter ever rewrites one into a single
+// space, the plain build embeds ignored.txt and the output comparison below
+// fails.
+//go:embed	ignored.txt
+var tabSeparated string
+
+//go:embed ignored.txt
+var nbspSeparated []byte
+
 type namedString string
 type namedBytes []byte
 type aliasString = namedString
+
+// A slice of a defined byte type is a byte slice for //go:embed, but it cannot
+// be converted from a []byte, so its decoded value must start as a string.
+type byteElem byte
+type elemSlice []byteElem
 
 //go:embed string.txt
 var namedText namedString
@@ -103,6 +124,12 @@ var aliasedText aliasString
 
 //go:embed bytes.txt
 var namedData namedBytes
+
+//go:embed bytes.txt
+var elemText []byteElem
+
+//go:embed bytes.txt
+var elemNamed elemSlice
 
 var initialized = text + "!\n"
 
@@ -122,6 +149,21 @@ func main() {
 	aliasData, _ := aliased.ReadFile("static/a.txt")
 	if string(data) != string(aliasData) {
 		panic("alias differs")
+	}
+	aliasData[0] ^= 0xff
+	again, err := assets.ReadFile("static/a.txt")
+	if err != nil || string(again) != string(data) || aliasData[0] == data[0] {
+		panic("ReadFile results must have independent storage")
+	}
+	held, err := assets.Open("static/a.txt")
+	if err != nil {
+		panic(err)
+	}
+	again[0] ^= 0xff
+	heldData, err := io.ReadAll(held)
+	held.Close()
+	if err != nil || string(heldData) != string(data) {
+		panic("ReadFile mutation must not change an open file")
 	}
 	nested, _ := assets.ReadFile("static/sub/nested.txt")
 	fmt.Printf("nested: %s", nested)
@@ -150,6 +192,8 @@ func main() {
 		return nil
 	})
 	fmt.Printf("variables: %s|%s|%s|%s|%s|%s", text, bytes, namedText, aliasedText, namedData, initialized)
+	fmt.Printf("elem: %s|%d/%d %s|%d/%d\n", elemText, len(elemText), cap(elemText), elemNamed, len(elemNamed), cap(elemNamed))
+	fmt.Printf("ignored: %q %q\n", tabSeparated, nbspSeparated)
 	fmt.Printf("raw: %s", rawPattern)
 }
 -- obfuscate/string.txt --
@@ -157,6 +201,8 @@ GARBLE_EMBED_STRING_SECRET_194
 -- obfuscate/empty.txt --
 -- obfuscate/tiny.txt --
 x
+-- obfuscate/ignored.txt --
+GARBLE_IGNORED_SEPARATOR_SECRET_194
 -- obfuscate/bytes.txt --
 GARBLE_EMBED_BYTES_SECRET_194
 -- obfuscate/raw pattern.txt --
@@ -194,4 +240,8 @@ variables: GARBLE_EMBED_STRING_SECRET_194
 |GARBLE_EMBED_BYTES_SECRET_194
 |GARBLE_EMBED_STRING_SECRET_194
 !
+elem: GARBLE_EMBED_BYTES_SECRET_194
+|30/30 GARBLE_EMBED_BYTES_SECRET_194
+|30/30
+ignored: "" ""
 raw: GARBLE_RAW_PATTERN_SECRET_194

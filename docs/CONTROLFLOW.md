@@ -596,6 +596,21 @@ _s2a_l4:
 ### Caveats
 
 * Obfuscation breaks the lazy iteration over maps. See: [ssa2ast/polyfill.go](../internal/ssa2ast/polyfill.go)
+* A value that has to survive a block boundary is declared once for the whole flattened function.
+  That declaration cannot be written when neither the value's type nor an unnamed equivalent is
+  writable from the converted file, for example a methodless unexported named basic type of another
+  package, or a pointer to an unexported struct of another package. An exported named type of
+  another package is writable, and an unexported one whose exported method set is all the value
+  needs is declared through an emulated interface, so values of those types do cross block
+  boundaries. When the declaration cannot be written, the build fails with an error naming the
+  function, the variable and the type; keep that value inside one block, or remove the directive
+  from the function.
+* A `defer` inside a range-over-func loop body keeps its function as written, and the build prints
+  a warning naming it. go/ssa lowers such a loop with a synthetic `ssa:deferstack()` call in the
+  enclosing function and attaches the load of that cell to the deferred call, so the loop body runs
+  in a synthesized function that receives the defer stack. Neither the call nor the operand has a
+  source form, and a converted body would run the deferred calls when that synthesized function
+  returns instead of at the end of the enclosing function, so the function is not flattened.
 
 ### Complexity benchmark
 

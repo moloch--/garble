@@ -1,5 +1,8 @@
 # garble
 
+[![Join Discord](https://img.shields.io/badge/Join-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/pKxTR6gCYX)
+[![CI](https://github.com/burrowers/garble/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/burrowers/garble/actions/workflows/test.yml?query=branch%3Amaster)
+
 	go install mvdan.cc/garble@latest # or @master
 
 Obfuscate Go code by wrapping the Go toolchain. Requires Go 1.27 or later.
@@ -11,6 +14,10 @@ The tool also supports `garble test` to run tests with obfuscated code,
 `garble reverse` to de-obfuscate text such as stack traces,
 and `garble bug` to file a pre-filled bug report.
 Run `garble -h` to see all available commands and flags.
+
+Compiler, assembler, and linker failures retain the original diagnostics and add
+an automatically reversed copy when obfuscated names or filenames can be resolved.
+Successful build diagnostics and output from executed programs are left unchanged.
 
 ### Purpose
 
@@ -34,8 +41,7 @@ order to:
 * [Obfuscate literals](#literal-obfuscation) and [embedded files](#embedded-file-obfuscation), if the `-literals` flag is given
 * Remove [extra information](#tiny-mode), if the `-tiny` flag is given
 
-The tool obfuscates all supported packages being built, including the standard runtime.
-The unsupported `runtime/cgo` and `crypto/internal/fips140` packages are excluded.
+The tool obfuscates all packages being built, including the standard runtime.
 Runtime obfuscation follows Go's supported `GOOS`/`GOARCH` targets; Garble does not
 maintain a narrower architecture allowlist.
 
@@ -64,6 +70,29 @@ For example, the `-tiny` flag can make binaries 15% smaller,
 similar to the [common practice in Android](https://developer.android.com/build/shrink-code#obfuscate) to reduce app sizes.
 Obfuscation has also helped some open source developers work around
 anti-virus scans incorrectly treating Go binaries as malware.
+
+### Word-list naming
+
+Use `garble -wordlist=words.txt build` to replace identifier, package-path,
+and filename hashes with underscore-separated combinations of words.
+
+The file contains one lowercase ASCII word per line, at most eight letters per
+word. Blank lines and surrounding whitespace are ignored. The list is sorted
+and deduplicated, so changing its order or location does not change obfuscation.
+It must contain between 2 and 65,536 distinct words. No dictionary is bundled.
+
+Garble chooses the smallest word count, at least two, whose combination space
+contains at least 48 bits. For example, 256 words require six words per name.
+Underscores make combinations unambiguous, and the first letter preserves a
+Go identifier's exported status. Lists that could produce names longer than
+128 bytes are rejected. Names are never truncated, because truncation would
+increase collisions. The mapping uses the same salted hash as the normal mode,
+without assigning names in traversal order.
+
+The root process snapshots the list for compiler subprocesses, and its canonical
+contents are included in build-cache keys. Supply the same list and seed to
+`garble reverse` that you used for the build. Word names are longer than the
+normal hashes and can increase binary size, especially with a small dictionary.
 
 ### Literal obfuscation
 
@@ -111,13 +140,21 @@ Runtime code which prints panics, fatal errors, and trace/debug info is removed.
 Many symbol names are also omitted from binary sections at link time.
 All in all, this can make binaries about 15% smaller.
 
-With this flag, no panics or fatal runtime errors will ever be printed, but they
-can still be handled internally with `recover` as normal.
+With this flag, a panic still prints a single line, so a crash is not mistaken
+for a program which exited without running. A plain string panic prints
+`panic: <token>`, where the token is a hash of the message; `garble -tiny reverse`
+maps it back to the original message using the same source and seed, as long as
+the message is known at compile time. Panic values which are not strings are
+never formatted, and print `panic: hidden` instead. When a deferred call panics
+while another panic unwinds, the line reports the original panic, which is the
+message a regular build prints first.
+Fatal runtime errors stay silent. Panics can still be handled with `recover` as
+normal.
 
-Note that this flag can make debugging crashes harder, as a panic will simply
-exit the entire program without printing a stack trace, and source code
-positions and many names are removed.
-Similarly, `garble reverse` is generally not useful in this mode.
+Note that this flag can make debugging crashes harder, as a panic prints no
+stack trace and no source position, and many names are removed.
+`garble reverse` can still recover panic messages and obfuscated names in this
+mode, but it cannot recover source positions.
 
 ### Control flow obfuscation
 
@@ -168,10 +205,6 @@ if a `-seed` value used in a build is lost, `garble reverse` will not work.
 Most of these can improve with time and effort. The purpose of this section is
 to document the current shortcomings of this tool.
 
-* Exported methods are never obfuscated at the moment, since they could
-  be required by interfaces. This area is a work in progress; see
-  [#3](https://github.com/burrowers/garble/issues/3).
-
 * There is no supported way to exclude obfuscating a selection of files or packages.
   More often than not, a user would want to do this to work around a bug; please file the bug instead.
 
@@ -190,13 +223,14 @@ to document the current shortcomings of this tool.
   will not work in obfuscated binaries. This can affect
   [loading timezones](https://github.com/golang/go/issues/51473#issuecomment-2490564684), for example.
 
+### Community
+
+We use the `#garble` channel on the [zeitgeist Discord](https://discord.gg/pKxTR6gCYX) to chat.
+
 ### Contributing
 
 We welcome new contributors. If you would like to contribute, see
 [CONTRIBUTING.md](CONTRIBUTING.md) as a starting point.
-
-Please file an issue before sending a PR, whether it is a bug report or a
-feature request, so that we can agree on the problem and its solution first.
 
 
 [![CI powered by Namespace](https://namespace.so/oss/badge.svg)](https://namespace.so/github-actions/?utm_source=oss&utm_campaign=garble)

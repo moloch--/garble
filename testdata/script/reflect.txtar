@@ -1,13 +1,20 @@
-exec garble build
+env GARBLE_CACHE=${WORK}/garble-cache
+# A fixed seed makes original and obfuscated method ordering differ reliably.
+exec garble -seed=0002deadbeef build
 exec ./main
 cmp stdout main.stdout
 
-! binsubstr main$exe 'garble_main.go' 'test/main' 'importedpkg.','IndirectObfuscated' 'IndirectNamedWithoutReflect' 'AliasIndirectNamedWithReflect' 'AliasIndirectNamedWithoutReflect' 'FmtTypeField' 'LocalObfuscated' 'CallResultObfuscated'
-binsubstr main$exe 'ReflectInDefined' 'ExportedField2' 'unexportedField2' 'IndirectUnobfuscated' 'IndirectNamedWithReflect' 'ForeignNamedType' 'DownstreamField' 'SiblingField'
+! binsubstr main$exe 'garble_main.go' 'test/main' 'importedpkg.','IndirectObfuscated' 'IndirectNamedWithoutReflect' 'AliasIndirectNamedWithReflect' 'AliasIndirectNamedWithoutReflect' 'FmtTypeField' 'LocalObfuscated' 'CallResultObfuscated' 'RecurField'
+binsubstr main$exe 'ReflectInDefined' 'ExportedField2' 'unexportedField2' 'IndirectUnobfuscated' 'IndirectNamedWithReflect' 'ForeignNamedType' 'DownstreamField' 'SiblingField' 'anyTableRow' 'PanicCarriedAlpha' 'GenericPanicAlpha' 'InterfacePanicAlpha' 'DepPanicAlpha' 'RecursiveGenericName' 'RecursiveGenericArgName'
 stderr '^\*main\.StoredEarly$'
 stderr '^\*main\.TaintedLate$'
 stderr '^\*main\.FirstParam$'
 stderr '^\*main\.SecondParam$'
+stdout '^dynamic func value: dynamic-call$'
+stdout '^dynamic interface: dynamic-call$'
+! stderr '^relationship lookup failed$'
+stderr '^main.FirstOnly main.SecondOnly main.MergeFirst main.MergeSecond$'
+! binsubstr main$exe 'UnusedFirst' 'UnusedSecond'
 
 # A constant MethodByName must not retain unrelated exported methods.
 exec garble build -o methods-bin$exe ./methods
@@ -15,16 +22,92 @@ exec ./methods-bin$exe
 stdout '^used$'
 ! binsubstr methods-bin$exe 'unused-method-marker'
 
+# Keep GOCACHE and the seed so only the linker runs after deleting the Garble
+# cache. It must get the reflected names from the cached archives.
+rm garble-cache
+exec garble -seed=0002deadbeef build -ldflags=-X=main.unused=changed
+exec ./main
+cmp stdout main.stdout
+
+# The cached package archive carries its own name records for the linker.
+exec garble -seed=0002deadbeef build -o reflected.a ./importedpkg
+exec go tool pack t reflected.a
+stdout '^garble-reflect$'
+exec go tool pack p reflected.a garble-reflect
+stdout '^ReflectTypeOf$'
+! stdout '^IndirectUnobfuscated$'
+
 [short] stop # no need to verify this with -short
 
 # Check that the program works as expected without garble.
 go build
 exec ./main
 cmp stdout main.stdout
+
+-- method_order.go --
+package main
+
+import "reflect"
+
+type orderedMethods struct{}
+
+func (orderedMethods) AlphaMethod() string  { return "AlphaMethod" }
+func (orderedMethods) MiddleMethod() string { return "MiddleMethod" }
+func (orderedMethods) ZuluMethod() string   { return "ZuluMethod" }
+
+type orderedInterface interface {
+	AlphaMethod() string
+	MiddleMethod() string
+	ZuluMethod() string
+}
+
+type directTypeForReceiver struct{}
+type genericTypeForReceiver struct{}
+
+func (directTypeForReceiver) TypeForDirectMethod()   {}
+func (genericTypeForReceiver) TypeForGenericMethod() {}
+
+func genericReflectedType[T any]() reflect.Type { return reflect.TypeFor[T]() }
+
+func checkMethodOrder() {
+	for _, test := range []struct {
+		typ  reflect.Type
+		name string
+	}{
+		{reflect.TypeFor[directTypeForReceiver](), "TypeForDirectMethod"},
+		{genericReflectedType[genericTypeForReceiver](), "TypeForGenericMethod"},
+	} {
+		method, ok := test.typ.MethodByName(test.name)
+		if !ok || method.Name != test.name {
+			panic("method lost through TypeFor")
+		}
+	}
+	value := reflect.ValueOf(orderedMethods{})
+	iface := orderedInterface(orderedMethods{})
+	ifaceValue := reflect.ValueOf(&iface).Elem()
+	for _, v := range []reflect.Value{value, ifaceValue} {
+		for i, name := range []string{"AlphaMethod", "MiddleMethod", "ZuluMethod"} {
+			method := v.Type().Method(i)
+			if method.Name != name || method.Index != i {
+				panic("reflected method ordering")
+			}
+			byName, ok := v.Type().MethodByName(name)
+			if !ok || byName.Index != i {
+				panic("reflected method index")
+			}
+			for _, call := range []reflect.Value{v.Method(i), v.MethodByName(name)} {
+				if call.Type().NumIn() != 0 || call.Call(nil)[0].String() != name {
+					panic("reflected method dispatch")
+				}
+			}
+		}
+	}
+}
+
 -- go.mod --
 module test/main
 
-go 1.23
+go 1.27
 -- garble_main.go --
 package main
 
@@ -34,6 +117,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
@@ -47,6 +131,10 @@ import (
 
 	"test/main/importedpkg"
 	"test/main/importedpkg2"
+	"test/main/migrate"
+	"test/main/migratefirst"
+	"test/main/migrateother"
+	"test/main/ormapi"
 )
 
 var Sink interface{}
@@ -82,9 +170,212 @@ func (optionData) IterateMergedOption() any {
 
 type methodCallReceiver struct{}
 
+// Types reached from a reflected value only through a map key or a function
+// signature must keep their original names as well, since reflect exposes both
+// positions to the user.
+type MapKeyReflect struct {
+	KeyName string
+	KeyPort int
+}
+
+type FuncArgReflect struct {
+	ArgName string
+}
+
+// reflect.TypeFor exposes a type which no value carries, so its type argument
+// has to be recorded on its own: directly, through a generic wrapper in this
+// package, in another package, and from a closure inside a generic function.
+// Each shape uses its own struct type, since reflection records a field by the
+// identity of its struct, not by the name of the type that embeds it.
+type TypeForDirect struct{ DirectField int }
+type TypeForWrapped struct{ WrappedField int }
+type TypeForForeign struct{ ForeignField int }
+type TypeForClosure struct{ ClosureField int }
+type TypeForSlice struct{ SliceField int }
+type TypeForPairArg struct{ PairArgField int }
+type TypeForPair[A, B any] struct {
+	PairFirst  A
+	PairSecond B
+}
+
+func typeForWrapped[T any]() reflect.Type { return reflect.TypeFor[T]() }
+func typeForSlice[T any]() reflect.Type   { return reflect.TypeFor[[]T]() }
+func typeForPair[A, B any]() reflect.Type { return reflect.TypeFor[TypeForPair[A, B]]() }
+
+func typeForClosure[T any]() reflect.Type {
+	return func() reflect.Type { return reflect.TypeFor[T]() }()
+}
+
+// A method of a generic type reflects on its receiver's type parameter. go/ssa
+// hands out no body for such a method through MethodValue, and the type
+// argument is unknown where the method is declared, so both the body and the
+// call sites have to contribute for the names to survive. Each shape uses its
+// own struct type, since a field name is recorded per struct identity: a shape
+// that kept the name would hide the others.
+type TypeForMethodField struct{ MethodValueField int }
+type TypeOfMethodField struct{ MethodValueField int }
+type TypeForMethodPointerField struct{ MethodValueField int }
+type TypeOfMethodTwoField struct{ MethodArgField int }
+type TypeForMethodForeignField struct{ MethodValueField int }
+type TypeOfMethodForeignField struct{ MethodArgField int }
+
+type TypeForMethod[T any] struct{ MethodV T }
+type TypeForMethodTwo[K, V any] struct {
+	MethodFirst  K
+	MethodSecond V
+}
+
+func (h TypeForMethod[T]) TypeFor() reflect.Type { return reflect.TypeFor[T]() }
+
+func (h TypeForMethod[T]) TypeOf() reflect.Type { return reflect.TypeOf(h.MethodV) }
+
+func (h *TypeForMethod[T]) TypeForPointer() reflect.Type { return reflect.TypeFor[T]() }
+
+func (p TypeForMethodTwo[K, V]) TypeOfSecond() reflect.Type { return reflect.TypeOf(p.MethodSecond) }
+
+func typeForField(t reflect.Type, name string) string {
+	if field, ok := t.FieldByName(name); ok {
+		return t.Name() + " " + field.Name
+	}
+	return "missing " + name
+}
+
+// Likewise for the parameter and result types of a method whose receiver type
+// is reflected: Type.Method and Type.MethodByName expose that signature, but it
+// only exists in the method set, not in the type's underlying struct.
+type MethodArgReflect struct {
+	MethodArgName string
+}
+
+type MethodResultReflect struct {
+	MethodResultName string
+}
+
+type MethodSignatureReflect struct{}
+
+func (MethodSignatureReflect) Handle(arg MethodArgReflect) MethodResultReflect {
+	return MethodResultReflect{MethodResultName: arg.MethodArgName}
+}
+
+// The same position exists on an interface's method set.
+type MethodIfaceArgReflect struct {
+	MethodIfaceArgName string
+}
+
+type MethodIfaceReflect interface {
+	Serve(arg MethodIfaceArgReflect)
+}
+
+// A defined interface reaches its method signatures through its type object.
+// An unnamed interface type has none: it only exists where it is spelled out,
+// such as this field, so its signature components are reachable only by
+// walking the interface type itself. Both a named and an anonymous struct
+// result must keep their field names.
+type UnnamedIfaceResultReflect struct {
+	UnnamedIfaceResultName string
+}
+
+type UnnamedIfaceHolder struct {
+	Anon interface {
+		UnnamedIface() UnnamedIfaceResultReflect
+		UnnamedStruct() struct{ UnnamedIfaceAnonName int }
+	}
+}
+
+// A generic method's signature is substituted with the type arguments of each
+// instantiation, so one generic type exposes different named types through the
+// same method. Every instantiation needs its own recording, not just the first
+// one whose origin type object Garble records.
+type GenericMethodArgReflect struct {
+	GenericMethodArgName string
+}
+
+type GenericMethodOtherArgReflect struct {
+	GenericMethodOtherArgName int
+}
+
+type GenericMethodSignatureReflect[T any] struct{}
+
+func (GenericMethodSignatureReflect[T]) Take(v T) T { return v }
+
+// A generic struct's field holds its type parameter, so the reflected field
+// type is the instantiation's argument. Recording the origin struct keeps the
+// field identities but leaves that substituted type unrecorded.
+type GenericFieldArgReflect struct {
+	GenericFieldArgName string
+}
+
+type GenericFieldOtherArgReflect struct {
+	GenericFieldOtherArgName int
+}
+
+type GenericFieldStructReflect[T any] struct {
+	GenericFieldValue T
+}
+
 func (methodCallReceiver) M() string { return "M called" }
 
+// A reflected argument can reach the reflecting function only through a
+// dynamically dispatched call: a function value taken from a map, or an
+// interface method selection. Go requires the callee to have the signature the
+// call is made through, so the reflected parameter is known even though the
+// callee itself is not.
+type DynamicCallJob struct{ DynamicCallField string }
+
+type DynamicCallInspector interface{ Inspect(any) string }
+
+type dynamicCallImpl struct{}
+
+func (dynamicCallImpl) Inspect(v any) string { return inspectDynamic(v) }
+
+func inspectDynamic(v any) string {
+	f := reflect.ValueOf(v).FieldByName("DynamicCallField")
+	if !f.IsValid() {
+		return "<missing>"
+	}
+	return f.String()
+}
+
+// A package can declare a package-level type and a function-local type with
+// the same name, and encoding/json reflects on the fields of both. Each type
+// object keeps its own field names, whichever of the two is reached first.
+type ShadowedName struct{ PackageField string }
+
+type ShadowedNameLate struct{ LateField string }
+
+func encodePackageShadowedName() string {
+	enc, _ := json.Marshal(ShadowedName{PackageField: "package-first"})
+	return string(enc)
+}
+
+func shadowedNames() string {
+	before := encodePackageShadowedName()
+	type ShadowedName struct{ LocalField string }
+	var local ShadowedName
+	if err := json.Unmarshal([]byte(`{"LocalField":"local-second"}`), &local); err != nil {
+		panic(err)
+	}
+	after, _ := json.Marshal(local)
+	return before + " " + string(after) + " " + local.LocalField
+}
+
+func shadowedNamesLocalFirst() string {
+	localJSON, localValue := func() (string, string) {
+		type ShadowedNameLate struct{ EarlyField string }
+		var early ShadowedNameLate
+		if err := json.Unmarshal([]byte(`{"EarlyField":"early-first"}`), &early); err != nil {
+			panic(err)
+		}
+		out, _ := json.Marshal(early)
+		return string(out), early.EarlyField
+	}()
+	late, _ := json.Marshal(ShadowedNameLate{LateField: "late-second"})
+	return localJSON + " " + localValue + " " + string(late)
+}
+
 func main() {
+	checkTypelinks()
+	checkMethodOrder()
 	var methodReceiver any = methodCallReceiver{}
 	fmt.Println(reflect.ValueOf(methodReceiver).Method(0).Call(nil)[0])
 
@@ -99,6 +390,107 @@ func main() {
 	printfWithoutPackage("%T\n", importedpkg.ReflectTypeOfIndirect(4))
 	fmt.Println(reflect.TypeOf(importedpkg2.ForeignNamedType{}).Name())
 
+	for _, check := range []struct{ label, got string }{
+		{"typefor direct", typeForField(reflect.TypeFor[TypeForDirect](), "DirectField")},
+		{"typefor wrapper", typeForField(typeForWrapped[TypeForWrapped](), "WrappedField")},
+		{"typefor closure", typeForField(typeForClosure[TypeForClosure](), "ClosureField")},
+		{"typefor slice", typeForField(typeForSlice[TypeForSlice]().Elem(), "SliceField")},
+		{"typefor foreign", typeForField(importedpkg.TypeForForeign[TypeForForeign](), "ForeignField")},
+		{"typefor foreign struct", typeForField(importedpkg.TypeForForeignWrapped[TypeForPairArg](), "ForeignField")},
+		{"typefor foreign arg", typeForField(importedpkg.TypeForForeignWrapped[TypeForPairArg]().Field(0).Type, "PairArgField")},
+		{"typefor pair", typeForField(typeForPair[TypeForPairArg, TypeForWrapped](), "PairFirst")},
+		{"typefor pair arg", typeForField(typeForPair[TypeForPairArg, TypeForWrapped]().Field(0).Type, "PairArgField")},
+		{"typefor generic method", typeForField(TypeForMethod[TypeForMethodField]{}.TypeFor(), "MethodValueField")},
+		{"typeof generic method", typeForField(TypeForMethod[TypeOfMethodField]{}.TypeOf(), "MethodValueField")},
+		{"typefor generic method pointer", typeForField((&TypeForMethod[TypeForMethodPointerField]{}).TypeForPointer(), "MethodValueField")},
+		{"typeof generic method two params", typeForField(TypeForMethodTwo[TypeForPairArg, TypeOfMethodTwoField]{}.TypeOfSecond(), "MethodArgField")},
+		{"typefor generic method foreign", typeForField(importedpkg.TypeForMethod[TypeForMethodForeignField]{}.TypeFor(), "MethodValueField")},
+		{"typeof generic method foreign", typeForField(importedpkg.TypeForMethod[TypeOfMethodForeignField]{}.TypeOf(), "MethodArgField")},
+	} {
+		fmt.Println(check.label+":", check.got)
+	}
+	keyType := reflect.TypeOf(map[MapKeyReflect]bool{}).Key()
+	fmt.Println("map key:", typeForField(keyType, "KeyName"))
+	argType := reflect.TypeOf(func(FuncArgReflect) {}).In(0)
+	fmt.Println("func arg:", typeForField(argType, "ArgName"))
+	if m, ok := reflect.TypeOf(MethodSignatureReflect{}).MethodByName("Handle"); ok {
+		methodArg := m.Type.In(1)
+		fmt.Println("method arg:", typeForField(methodArg, "MethodArgName"))
+		methodResult := m.Type.Out(0)
+		fmt.Println("method result:", typeForField(methodResult, "MethodResultName"))
+	} else {
+		fmt.Println("method arg: method missing")
+	}
+	if m, ok := reflect.TypeOf((*MethodIfaceReflect)(nil)).Elem().MethodByName("Serve"); ok {
+		ifaceArg := m.Type.In(0)
+		fmt.Println("method iface arg:", typeForField(ifaceArg, "MethodIfaceArgName"))
+	} else {
+		fmt.Println("method iface arg: method missing")
+	}
+	anonIface := reflect.TypeOf(UnnamedIfaceHolder{}).Field(0).Type
+	if m, ok := anonIface.MethodByName("UnnamedIface"); ok {
+		result := m.Type.Out(0)
+		fmt.Println("unnamed iface result:", typeForField(result, "UnnamedIfaceResultName"))
+	} else {
+		fmt.Println("unnamed iface result: method missing")
+	}
+	if m, ok := anonIface.MethodByName("UnnamedStruct"); ok {
+		result := m.Type.Out(0)
+		if field, ok := result.FieldByName("UnnamedIfaceAnonName"); ok {
+			fmt.Println("unnamed iface struct:", field.Name)
+		} else {
+			fmt.Println("unnamed iface struct: missing")
+		}
+	} else {
+		fmt.Println("unnamed iface struct: method missing")
+	}
+	for _, typ := range []reflect.Type{
+		reflect.TypeOf(GenericMethodSignatureReflect[GenericMethodArgReflect]{}),
+		reflect.TypeOf(GenericMethodSignatureReflect[GenericMethodOtherArgReflect]{}),
+	} {
+		m, ok := typ.MethodByName("Take")
+		if !ok {
+			fmt.Println("generic method: method missing")
+			continue
+		}
+		arg := m.Type.In(1)
+		names := make([]string, 0, arg.NumField())
+		for i := range arg.NumField() {
+			names = append(names, arg.Field(i).Name)
+		}
+		fmt.Println("generic method:", arg.Name(), names)
+	}
+	for _, typ := range []reflect.Type{
+		reflect.TypeOf(GenericFieldStructReflect[GenericFieldArgReflect]{}),
+		reflect.TypeOf(GenericFieldStructReflect[GenericFieldOtherArgReflect]{}),
+		func() reflect.Type {
+			// This instantiation prints the same as the first one above.
+			type GenericFieldArgReflect struct{ ShadowedArgName int }
+			return reflect.TypeOf(GenericFieldStructReflect[GenericFieldArgReflect]{})
+		}(),
+	} {
+		field, ok := typ.FieldByName("GenericFieldValue")
+		if !ok {
+			fmt.Println("generic field: field missing")
+			continue
+		}
+		arg := field.Type
+		names := make([]string, 0, arg.NumField())
+		for i := range arg.NumField() {
+			names = append(names, arg.Field(i).Name)
+		}
+		fmt.Println("generic field:", arg.Name(), names)
+	}
+
+	// TypeFor visits the receiver both as a type argument and as a reflected
+	// type. Neither walk should follow the generic method back to its receiver.
+	recursive := reflect.TypeFor[RecursiveGenericReflect[RecursiveGenericArg]]()
+	if field, ok := recursive.FieldByName("RecursiveGenericName"); ok {
+		fmt.Println("recursive generic:", field.Type.Name(), field.Type.Field(0).Name)
+	} else {
+		fmt.Println("recursive generic: field missing")
+	}
+
 	// More complex use of reflect.
 	v := importedpkg.ReflectValueOfVar
 	printfWithoutPackage("%#v\n", v)
@@ -112,6 +504,8 @@ func main() {
 	// Use of a common library using reflect, encoding/json.
 	enc, _ := json.Marshal(EncodingT{Foo: 3})
 	fmt.Println(string(enc))
+	fmt.Println(shadowedNames())
+	fmt.Println(shadowedNamesLocalFirst())
 
 	// Another common library, text/template.
 	tmpl := template.Must(template.New("").Parse("Hello {{.Name}}."))
@@ -229,12 +623,32 @@ func main() {
 	user := StatUser{}
 	find(&user)
 
+	// GORM's migrator passes model values through a function-valued local
+	// closure before parsing their fields via reflection.
+	if err := ormapi.New(migrate.Get()).AutoMigrate(&ForeignPerson{}, &ForeignAccount{}); err != nil {
+		fmt.Fprintln(os.Stderr, "relationship lookup failed")
+	}
+	// Deferred interface matching must preserve exact parameter indexes.
+	ormapi.Inspect(migrate.Inspector{}, FirstOnly{}, UnusedFirst{}, UnusedSecond{}, SecondOnly{})
+	// Two dependency caches contribute different parameters to the same interface.
+	ormapi.Merger(migratefirst.Inspector{}).Merge(MergeFirst{}, MergeSecond{})
+	ormapi.Merger(migrateother.Inspector{}).Merge(MergeFirst{}, MergeSecond{})
+	fmt.Fprintf(os.Stderr, "%T %T %T %T\n", FirstOnly{}, SecondOnly{}, MergeFirst{}, MergeSecond{})
+
 	// Similar to gorm with composite literals instead of direct assignments
 	userComp := StatCompUser{}
 	findComp(&userComp)
 
 	x := UnnamedStructInterface(importedpkg.ReflectUnnamedStruct(0))
 	x.UnnamedStructMethod(struct{ UnnamedStructField string }{UnnamedStructField: "field value"})
+
+	// The same reflected value can only reach the inspecting function through
+	// a dynamically dispatched call; the fields must still keep their names.
+	dynJob := DynamicCallJob{DynamicCallField: "dynamic-call"}
+	dynHandlers := map[string]func(any) string{"inspect": inspectDynamic}
+	fmt.Println("dynamic func value:", dynHandlers["inspect"](dynJob))
+	var dynInspector DynamicCallInspector = dynamicCallImpl{}
+	fmt.Println("dynamic interface:", dynInspector.Inspect(dynJob))
 
 	// Local names not used in reflection should not be in the final binary,
 	// even if they are embedded in a struct and become a field name.
@@ -302,10 +716,34 @@ func main() {
 	// Keep the result types in the binary, so that binsubstr can see their names.
 	_ = fmt.Sprintf("%#v %#v", ptrResult, valResult)
 
+	// A reflected argument can also reach the reflecting function through a
+	// goroutine call (*ssa.Go) or a deferred call (*ssa.Defer), not just a
+	// direct call (*ssa.Call). The argument types must be protected in all
+	// three forms.
+	var reflectWG sync.WaitGroup
+	reflectWG.Add(1)
+	go recordReflected(&GoroutineReflectJob{GoroutineReflectField: "goroutine-call"},
+		"GoroutineReflectField", &reflectWG)
+	reflectWG.Wait()
+	fmt.Println("goroutine reflect:", lastReflected)
+
+	defer func() { fmt.Println("deferred reflect:", lastReflected) }()
+	defer recordReflected(&DeferredReflectJob{DeferredReflectField: "deferred-call"},
+		"DeferredReflectField", nil)
+
 	// SSA gives range-over-func defers a synthetic $ssa.deferStack type.
 	for i := range rangeFuncSequence {
 		defer fmt.Println("range defer", i)
 	}
+
+	// A table of interface values exposes the field names of the concrete
+	// types it holds even though no concretely typed call site mentions them.
+	checkAnyTable()
+	checkCrossPackageAny()
+	checkMapAndChanAny()
+	checkChanTransportAny()
+	checkProducerAny()
+	checkForeignStores()
 }
 
 func rangeFuncSequence(yield func(int) bool) {
@@ -314,6 +752,27 @@ func rangeFuncSequence(yield func(int) bool) {
 			return
 		}
 	}
+}
+
+// A reflected argument can reach the reflecting function through a goroutine
+// call or a deferred call, which SSA represents as *ssa.Go and *ssa.Defer
+// rather than *ssa.Call. Both evaluate their arguments at the statement, at the
+// same declared parameter positions as a direct call.
+type DeferredReflectJob struct {
+	DeferredReflectField string
+}
+
+type GoroutineReflectJob struct {
+	GoroutineReflectField string
+}
+
+var lastReflected string
+
+func recordReflected(v any, field string, wg *sync.WaitGroup) {
+	if wg != nil {
+		defer wg.Done()
+	}
+	lastReflected = reflect.ValueOf(v).Elem().FieldByName(field).String()
 }
 
 type EmbeddingIndirect struct {
@@ -459,9 +918,26 @@ func testx509() {
 		panic(err)
 	}
 
-	_, err = x509.ParseCertificate(derBytes)
+	cert, err := x509.ParseCertificate(derBytes)
 	if err != nil {
 		panic(err)
+	}
+	if !reflect.DeepEqual(cert.Subject.Organization, template.Subject.Organization) {
+		panic("certificate subject changed")
+	}
+	// A SEQUENCE of an RDN SET, not a SEQUENCE of SEQUENCEs. Compare exact
+	// DER and round-trip the named SET through the ASN.1 decoder.
+	rdn := pkix.RDNSequence{{{Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: "A"}}}
+	if reflect.TypeOf(rdn[0]).Name() != "RelativeDistinguishedNameSET" || reflect.TypeOf(pkix.AttributeTypeAndValueSET{}).Name() != "AttributeTypeAndValueSET" {
+		panic("pkix reflected name changed")
+	}
+	der, err := asn1.Marshal(rdn)
+	if err != nil || fmt.Sprintf("%x", der) != "300c310a30080603550403130141" {
+		panic(fmt.Sprintf("RDN SET encoding: %x, %v", der, err))
+	}
+	var decoded pkix.RDNSequence
+	if rest, err := asn1.Unmarshal(der, &decoded); err != nil || len(rest) != 0 || !reflect.DeepEqual(decoded, rdn) {
+		panic(fmt.Sprintf("RDN SET decoding: %v", err))
 	}
 }
 
@@ -516,6 +992,21 @@ func reflectUnrelatedConv() {
 	}
 	json.Marshal(msg)
 
+}
+
+type ForeignPerson struct {
+	ID        uint
+	AccountID uint
+}
+type FirstOnly struct{}
+type SecondOnly struct{}
+type UnusedFirst struct{}
+type UnusedSecond struct{}
+type MergeFirst struct{}
+type MergeSecond struct{}
+type ForeignAccount struct {
+	Person ForeignPerson
+	ID     uint
 }
 
 type StatUser struct {
@@ -702,6 +1193,493 @@ func closure() {
 	alias.Security = outer()
 }
 
+-- anytable.go --
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"sync"
+
+	"test/main/importedpkg"
+)
+
+// anyTableRow is only ever used through the interface values below, so the
+// encoders see it as an interface{} argument and never as a static type.
+type anyTableRow struct {
+	Alpha string
+	Beta  int
+}
+
+var anyTable = []struct {
+	label string
+	value any
+}{
+	{"pointer", &anyTableRow{Alpha: "a", Beta: 1}},
+}
+
+func checkAnyTable() {
+	for _, entry := range anyTable {
+		out, err := json.Marshal(entry.value)
+		fmt.Printf("any table %s: %s %v\n", entry.label, out, err)
+	}
+}
+
+// checkCrossPackageAny reflects on a value whose concrete type is boxed into the
+// interface inside another package, so this package never mentions the type.
+func checkCrossPackageAny() {
+	for _, entry := range importedpkg.InterfaceRows() {
+		out, err := json.Marshal(entry)
+		field := reflect.ValueOf(entry).Elem().FieldByName("CrossAlpha")
+		fmt.Printf("cross-package any: %s %v %v %q\n", out, err, field.IsValid(), field.String())
+	}
+}
+
+// mapAnyRow and chanAnyRow only ever travel through a map and a channel of
+// interface values, so reflection never sees either static type.
+type mapAnyRow struct {
+	MapAnyAlpha string
+	MapAnyBeta  int
+}
+
+type chanAnyRow struct {
+	ChanAnyAlpha string
+	ChanAnyBeta  int
+}
+
+func checkMapAndChanAny() {
+	m := map[string]any{"row": &mapAnyRow{MapAnyAlpha: "a", MapAnyBeta: 1}}
+	out, err := json.Marshal(m["row"])
+	field := reflect.ValueOf(m["row"]).Elem().FieldByName("MapAnyAlpha")
+	fmt.Printf("map any: %s %v %v %q\n", out, err, field.IsValid(), field.String())
+
+	c := make(chan any, 1)
+	c <- &chanAnyRow{ChanAnyAlpha: "a", ChanAnyBeta: 1}
+	received := <-c
+	out, err = json.Marshal(received)
+	field = reflect.ValueOf(received).Elem().FieldByName("ChanAnyAlpha")
+	fmt.Printf("chan any: %s %v %v %q\n", out, err, field.IsValid(), field.String())
+}
+
+// A channel which crosses a function boundary hides the value sent into it
+// from the function that reflects on the receive: the send names a parameter
+// in another function, or a free variable of a closure.
+type chanParamRow struct {
+	ChanParamAlpha string
+	ChanParamBeta  int
+}
+
+type chanClosureRow struct {
+	ChanClosureAlpha string
+	ChanClosureBeta  int
+}
+
+type chanFieldRow struct {
+	ChanFieldAlpha string
+	ChanFieldBeta  int
+}
+
+type chanMapRow struct {
+	ChanMapAlpha string
+	ChanMapBeta  int
+}
+
+type chanSliceRow struct {
+	ChanSliceAlpha string
+	ChanSliceBeta  int
+}
+
+// chanPublishRow travels through the parameter of a helper which sends its own
+// argument, so its concrete type only exists at the call site.
+type chanPublishRow struct {
+	ChanPublishAlpha string
+	ChanPublishBeta  int
+}
+
+func publishChan(c chan<- any, v any) { c <- v }
+
+// A generic instantiation is the same route as a plain helper: the call names
+// the value's type, and the send sits in the instantiated body.
+type chanGenericRow struct {
+	ChanGenericAlpha string
+	ChanGenericBeta  int
+}
+
+type chanGenericConcreteRow struct {
+	ChanGenericConcreteAlpha string
+	ChanGenericConcreteBeta  int
+}
+
+type chanGenericMethodRow struct {
+	ChanGenericMethodAlpha string
+	ChanGenericMethodBeta  int
+}
+
+func publishChanGeneric[T any](c chan<- any, v T) { c <- v }
+
+func publishChanGenericConcrete[T any](c chan<- any, v *chanGenericConcreteRow) { c <- v }
+
+type chanGenericRelay[T any] struct{}
+
+func (chanGenericRelay[T]) send(c chan<- any, v T) { c <- v }
+
+func sendChanParam(c chan<- any) {
+	c <- &chanParamRow{ChanParamAlpha: "a", ChanParamBeta: 1}
+}
+
+// A channel which is not a parameter, a package variable or a captured cell
+// still carries the value: a struct field handed to a plain function, a map
+// element and a slice element each hold the channel where the send reads it.
+type chanHub struct{ ch chan any }
+
+func sendChanField(h *chanHub, v any) { h.ch <- v }
+func readChanField(h *chanHub) any    { return <-h.ch }
+
+func checkChanTransportAny() {
+	c := make(chan any, 1)
+	sendChanParam(c)
+	reportField("chan param any", <-c, "ChanParamAlpha")
+
+	closureChan := make(chan any, 1)
+	func() {
+		closureChan <- &chanClosureRow{ChanClosureAlpha: "a", ChanClosureBeta: 1}
+	}()
+	reportField("chan closure any", <-closureChan, "ChanClosureAlpha")
+
+	hub := &chanHub{ch: make(chan any, 1)}
+	sendChanField(hub, &chanFieldRow{ChanFieldAlpha: "a", ChanFieldBeta: 1})
+	reportField("chan field any", readChanField(hub), "ChanFieldAlpha")
+
+	byName := map[string]chan any{"row": make(chan any, 1)}
+	byName["row"] <- &chanMapRow{ChanMapAlpha: "a", ChanMapBeta: 1}
+	reportField("chan map any", <-byName["row"], "ChanMapAlpha")
+
+	byIndex := []chan any{make(chan any, 1)}
+	byIndex[0] <- &chanSliceRow{ChanSliceAlpha: "a", ChanSliceBeta: 1}
+	reportField("chan slice any", <-byIndex[0], "ChanSliceAlpha")
+
+	publishChan(c, &chanPublishRow{ChanPublishAlpha: "a", ChanPublishBeta: 1})
+	reportField("chan publish any", <-c, "ChanPublishAlpha")
+
+	publishChanGeneric(c, &chanGenericRow{ChanGenericAlpha: "a", ChanGenericBeta: 1})
+	reportField("chan generic any", <-c, "ChanGenericAlpha")
+
+	publishChanGenericConcrete[int](c, &chanGenericConcreteRow{ChanGenericConcreteAlpha: "a", ChanGenericConcreteBeta: 1})
+	reportField("chan generic concrete any", <-c, "ChanGenericConcreteAlpha")
+
+	var genericRelay chanGenericRelay[*chanGenericMethodRow]
+	genericRelay.send(c, &chanGenericMethodRow{ChanGenericMethodAlpha: "a", ChanGenericMethodBeta: 1})
+	reportField("chan generic method any", <-c, "ChanGenericMethodAlpha")
+}
+
+// The producers below fill a container whose elements are interface values
+// somewhere else: through an index of a make'd slice, through a package-level
+// map or channel written by another function, through a range over a map, and
+// through a closure which captures the value. Each row has its own shape,
+// because identical struct types hash their field names identically.
+type makeIndexRow struct {
+	MakeIndexAlpha string
+	MakeIndexBeta  int
+}
+
+type globalMapRow struct {
+	GlobalMapAlpha string
+	GlobalMapBeta  int
+}
+
+type localMapRangeRow struct {
+	LocalMapRangeAlpha string
+	LocalMapRangeBeta  int
+}
+
+type globalChanRow struct {
+	GlobalChanAlpha string
+	GlobalChanBeta  int
+}
+
+type closureRow struct {
+	ClosureAlpha string
+	ClosureBeta  int
+}
+
+var globalAnyMap = map[string]any{}
+
+var globalAnyChan = make(chan any, 1)
+
+var closureAnyTable = []any{&closureRow{ClosureAlpha: "a", ClosureBeta: 1}}
+
+func fillGlobalAnyMap() {
+	globalAnyMap["row"] = &globalMapRow{GlobalMapAlpha: "a", GlobalMapBeta: 1}
+}
+
+func sendGlobalAnyChan() {
+	globalAnyChan <- &globalChanRow{GlobalChanAlpha: "a", GlobalChanBeta: 1}
+}
+
+var (
+	globalStoreAny       any
+	globalStoreMap       = map[string]any{}
+	funcGlobalParamAny   any
+	methodGlobalParamAny any
+)
+
+type globalStoreRow struct {
+	MethodGlobalAlpha string
+	MethodGlobalBeta  int
+}
+
+type globalStoreMapRow struct {
+	MethodGlobalMapAlpha string
+	MethodGlobalMapBeta  int
+}
+
+type funcGlobalParamRow struct {
+	FuncGlobalParamAlpha string
+	FuncGlobalParamBeta  uint16
+}
+
+type methodGlobalParamRow struct {
+	MethodGlobalParamAlpha string
+	MethodGlobalParamBeta  int64
+}
+
+type globalStoreWriter struct{}
+
+func (globalStoreWriter) store() {
+	globalStoreAny = &globalStoreRow{MethodGlobalAlpha: "a", MethodGlobalBeta: 1}
+	globalStoreMap["row"] = &globalStoreMapRow{MethodGlobalMapAlpha: "b", MethodGlobalMapBeta: 2}
+}
+
+func (globalStoreWriter) storeParam(v any) { methodGlobalParamAny = v }
+
+func storeGlobalParam(v any) { funcGlobalParamAny = v }
+
+func reportField(label string, value any, name string) {
+	out, err := json.Marshal(value)
+	field := reflect.ValueOf(value).Elem().FieldByName(name)
+	fmt.Printf("%s: %s %v %v %q\n", label, out, err, field.IsValid(), field.String())
+}
+
+type methodClosureRow struct {
+	MethodClosureAlpha string
+	MethodClosureBeta  int
+}
+
+type syncMapRow struct {
+	SyncMapAlpha string
+	SyncMapBeta  int
+}
+
+// globalSyncRow is stored in a package-level container, whose address is a
+// global: SSA keeps no referrers for it, so the calls on the container cannot
+// be found from the read.
+type globalSyncRow struct {
+	GlobalSyncAlpha string
+	GlobalSyncBeta  int
+}
+
+var globalSyncBox sync.Map
+
+// fieldStoreRow is only ever stored into an interface-carrying field by
+// another function, so nothing ties the store to the read that marshals it.
+type fieldStoreRow struct {
+	FieldStoreAlpha string
+	FieldStoreBeta  int
+}
+
+type fieldStoreHolder struct {
+	rows []any
+}
+
+func (holder fieldStoreHolder) report() string {
+	out, err := json.Marshal(holder.rows[0])
+	return fmt.Sprintf("%s %v", out, err)
+}
+
+// globalFieldRow sits in a container which is a field of a package-level
+// struct, so the store and the read build separate field addresses of the same
+// global.
+type globalFieldRow struct {
+	GlobalFieldAlpha string
+	GlobalFieldBeta  int
+}
+
+var containerHolder struct {
+	box sync.Map
+}
+
+func fillContainerHolder() {
+	containerHolder.box.Store("row", &globalFieldRow{GlobalFieldAlpha: "a", GlobalFieldBeta: 1})
+}
+
+// mapKeyRow is only reachable as the key of a map with interface keys, so its
+// type name is exposed by ranging the map and must survive obfuscation.
+type mapKeyRow struct {
+	MapKeyAlpha string
+	MapKeyBeta  int
+}
+
+// contextRow is stored through a constructor whose receiver the read never
+// shares, so only the constructor's own call site names the boxed type.
+type contextRow struct {
+	ContextAlpha string
+	ContextBeta  int
+}
+
+type contextRowKey struct{}
+
+// paramStoreRow reaches reflection only as the argument of a call whose callee
+// stores it into an interface field, so the concrete type exists at the call
+// site and not inside the function which writes the field.
+type paramStoreRow struct {
+	ParamStoreAlpha string
+	ParamStoreBeta  int
+}
+
+type paramStoreHolder struct {
+	field any
+}
+
+func (holder *paramStoreHolder) set(value any) { holder.field = value }
+
+// paramFuncRow takes the same route through a plain function rather than a
+// method, so the receiver is not part of the callee's parameter list.
+type paramFuncRow struct {
+	ParamFuncAlpha string
+	ParamFuncBeta  uint32
+}
+
+type paramFuncHolder struct {
+	field any
+}
+
+func fillParamFunc(holder *paramFuncHolder, value any) { holder.field = value }
+
+type methodClosureHolder struct{}
+
+// report marshals the captured value inside a closure whose enclosing function
+// is a method body, so the MakeClosure site is not a package-level function and
+// the bindings index would miss it if methods were not walked.
+func (methodClosureHolder) report() string {
+	rows := make([]any, 1)
+	rows[0] = &methodClosureRow{MethodClosureAlpha: "a", MethodClosureBeta: 1}
+	reported := ""
+	for _, captured := range rows {
+		func() {
+			out, err := json.Marshal(captured)
+			field := reflect.ValueOf(captured).Elem().FieldByName("MethodClosureAlpha")
+			reported = fmt.Sprintf("%s %v %v %q", out, err, field.IsValid(), field.String())
+		}()
+	}
+	return reported
+}
+
+func checkProducerAny() {
+	rows := make([]any, 1)
+	rows[0] = &makeIndexRow{MakeIndexAlpha: "a", MakeIndexBeta: 1}
+	reportField("make index any", rows[0], "MakeIndexAlpha")
+
+	fillGlobalAnyMap()
+	reportField("global map key any", globalAnyMap["row"], "GlobalMapAlpha")
+	for _, value := range globalAnyMap {
+		reportField("global map range any", value, "GlobalMapAlpha")
+	}
+
+	localMap := map[string]any{"row": &localMapRangeRow{LocalMapRangeAlpha: "a", LocalMapRangeBeta: 1}}
+	for _, value := range localMap {
+		reportField("local map range any", value, "LocalMapRangeAlpha")
+	}
+
+	sendGlobalAnyChan()
+	reportField("global chan any", <-globalAnyChan, "GlobalChanAlpha")
+
+	// A goroutine reads the range variable through a free variable, so the
+	// value is not visible in the closure's own operand list.
+	done := make(chan struct{})
+	for _, entry := range closureAnyTable {
+		go func() {
+			defer close(done)
+			reportField("closure any", entry, "ClosureAlpha")
+		}()
+	}
+	<-done
+
+	fmt.Printf("method closure any: %s\n", methodClosureHolder{}.report())
+
+	// A method of an external package stores the boxed value, so the producer
+	// is the argument of a call whose body belongs to another package.
+	var box sync.Map
+	box.Store("row", &syncMapRow{SyncMapAlpha: "a", SyncMapBeta: 1})
+	loaded, ok := box.Load("row")
+	if !ok {
+		panic("missing sync map entry")
+	}
+	reportField("sync map any", loaded, "SyncMapAlpha")
+
+	// The same container at package level: the receiver is a global, which has
+	// no referrers, so the store and the read are unrelated SSA values.
+	globalSyncBox.Store("row", &globalSyncRow{GlobalSyncAlpha: "a", GlobalSyncBeta: 1})
+	fromGlobal, ok := globalSyncBox.Load("row")
+	if !ok {
+		panic("missing global sync map entry")
+	}
+	reportField("global sync map any", fromGlobal, "GlobalSyncAlpha")
+
+	// The producer is a field store in this function, and the read is a method
+	// which marshals the same field.
+	fieldHolder := fieldStoreHolder{}
+	fieldHolder.rows = append(fieldHolder.rows, &fieldStoreRow{FieldStoreAlpha: "a", FieldStoreBeta: 1})
+	fmt.Printf("field store any: %s\n", fieldHolder.report())
+
+	// The container is a field of a package-level struct, so every call builds
+	// its own address of the same field.
+	fillContainerHolder()
+	fromHolder, ok := containerHolder.box.Load("row")
+	if !ok {
+		panic("missing global struct field entry")
+	}
+	reportField("global struct field any", fromHolder, "GlobalFieldAlpha")
+
+	// A key of interface type carries its concrete type into a reflected range
+	// just as a map value does.
+	keyed := map[any]string{&mapKeyRow{MapKeyAlpha: "a", MapKeyBeta: 1}: "value"}
+	for key := range keyed {
+		fmt.Printf("map key any: %s\n", reflect.TypeOf(key).Elem().Name())
+	}
+
+	// The container is built by a constructor in another package, so the read
+	// shares the returned value but no receiver with the store.
+	ctx := context.WithValue(context.Background(), contextRowKey{}, &contextRow{ContextAlpha: "a", ContextBeta: 1})
+	reportField("context value any", ctx.Value(contextRowKey{}), "ContextAlpha")
+
+	// The producer is the callee's own parameter, so the concrete type only
+	// exists at this call site and the field index on its own records an empty
+	// interface.
+	paramHolder := &paramStoreHolder{}
+	paramHolder.set(&paramStoreRow{ParamStoreAlpha: "a", ParamStoreBeta: 1})
+	reportField("param store any", paramHolder.field, "ParamStoreAlpha")
+
+	funcHolder := &paramFuncHolder{}
+	fillParamFunc(funcHolder, &paramFuncRow{ParamFuncAlpha: "b", ParamFuncBeta: 2})
+	reportField("param func store any", funcHolder.field, "ParamFuncAlpha")
+
+	// A package-level variable is filled by whichever function owns the write.
+	// A method body is not a package member, so a value it constructs is lost
+	// to the member-function walk; when the value is a callee's own parameter,
+	// the concrete type exists only at the caller's argument.
+	globalStoreWriter{}.store()
+	reportField("method global any", globalStoreAny, "MethodGlobalAlpha")
+	reportField("method global map any", globalStoreMap["row"], "MethodGlobalMapAlpha")
+
+	storeGlobalParam(&funcGlobalParamRow{FuncGlobalParamAlpha: "c", FuncGlobalParamBeta: 3})
+	reportField("func global param any", funcGlobalParamAny, "FuncGlobalParamAlpha")
+
+	globalStoreWriter{}.storeParam(&methodGlobalParamRow{MethodGlobalParamAlpha: "d", MethodGlobalParamBeta: 4})
+	reportField("method global param any", methodGlobalParamAny, "MethodGlobalParamAlpha")
+}
+
 -- importedpkg/imported.go --
 package importedpkg
 
@@ -740,6 +1718,29 @@ type ReflectInDefined struct {
 
 	importedpkg2.ReflectInSiblingImport
 }
+
+// TypeForForeign reflects a type which this package never names, so only the
+// call site that instantiates it knows which type must survive.
+func TypeForForeign[T any]() reflect.Type { return reflect.TypeFor[T]() }
+
+// TypeForForeignStruct wraps its type parameter in a named type of this
+// package, so both the wrapper's field and the substituted type are exposed.
+type TypeForForeignStruct[T any] struct {
+	ForeignField T
+}
+
+func TypeForForeignWrapped[T any]() reflect.Type {
+	return reflect.TypeFor[TypeForForeignStruct[T]]()
+}
+
+// TypeForMethod reflects on its receiver's type parameter from inside a method,
+// in a package that never instantiates it, so the method's call sites are the
+// only place where the type argument is known.
+type TypeForMethod[T any] struct{ MethodV T }
+
+func (h TypeForMethod[T]) TypeFor() reflect.Type { return reflect.TypeFor[T]() }
+
+func (h TypeForMethod[T]) TypeOf() reflect.Type { return reflect.TypeOf(h.MethodV) }
 
 var ReflectInDefinedVar = ReflectInDefined{ExportedField2: 9000}
 
@@ -793,6 +1794,29 @@ func (ReflectUnnamedStruct) UnnamedStructMethod(s struct{ UnnamedStructField str
 	fmt.Println(reflect.TypeOf(s))
 }
 
+// interfaceRow is only ever boxed into the interface value below, so the
+// package that reflects on InterfaceRows never mentions the type itself. Its
+// field names differ from every other struct in this script, because
+// hashWithStruct gives identical fields of identical struct shapes the same
+// hashed name.
+type interfaceRow struct {
+	CrossAlpha string
+	CrossBeta  int
+}
+
+func InterfaceRows() []any {
+	return []any{&interfaceRow{CrossAlpha: "a", CrossBeta: 1}}
+}
+
+// PanicOwnType leaves this package only through panic: the caller recovers it
+// and reflects on a type it never names in its own source.
+type PanicOwnType struct {
+	DepPanicAlpha string
+}
+
+func PanicWithOwnType() {
+	panic(PanicOwnType{DepPanicAlpha: "dep"})
+}
 -- importedpkg2/imported2.go --
 package importedpkg2
 
@@ -808,7 +1832,6 @@ type FieldByNameWrapper[T any] struct {
 	Value   T
 	Present bool
 }
-
 -- importedpkg/indirect/indirect.go --
 package indirect
 
@@ -827,13 +1850,14 @@ type IndirectNamedWithoutReflect struct {
 
 	DuplicateFieldName int
 }
-
 -- methods/main.go --
 package main
 
 import (
 	"fmt"
 	"reflect"
+
+	"test/main/methodlookup"
 )
 
 type T struct{}
@@ -843,22 +1867,102 @@ func (T) Unused() string { return "unused-method-marker" }
 
 func main() {
 	it := reflect.TypeOf((*interface{ Used() string })(nil)).Elem()
-	if m, ok := it.MethodByName("Used"); !ok || m.Name != "Used" {
+	if m, ok := methodlookup.Find(it); !ok || m.Name != "Used" {
 		panic("interface Used not found")
 	}
-	m, ok := reflect.TypeOf(T{}).MethodByName("Used")
+	m, ok := methodlookup.Find(reflect.TypeOf(T{}))
 	if !ok {
 		panic("Used not found")
 	}
 	fmt.Println(m.Func.Call([]reflect.Value{reflect.ValueOf(T{})})[0].String())
+}
+-- methodlookup/lookup.go --
+package methodlookup
+
+import "reflect"
+
+//go:noinline
+func Find(t reflect.Type) (reflect.Method, bool) { return t.MethodByName("Used") }
+
+-- typelinks.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"unsafe"
+)
+
+//go:linkname typelinks reflect.typelinks
+func typelinks() ([]unsafe.Pointer, [][]int32)
+
+// typeAt makes a reflect.Type from a type descriptor of the binary.
+func typeAt(p unsafe.Pointer) reflect.Type {
+	var i any
+	(*[2]unsafe.Pointer)(unsafe.Pointer(&i))[0] = p
+	return reflect.TypeOf(i)
+}
+
+type ReflectedPath string
+
+type Reflected struct {
+	Name  string
+	Paths []ReflectedPath
+}
+
+func checkTypelinks() {
+	var r Reflected
+	json.Unmarshal([]byte(`{"Name":"x","Paths":["a"]}`), &r)
+
+	// reflect finds the types it can construct, such as []T for SliceOf,
+	// by a binary search over the typelinks.
+	sections, offsets := typelinks()
+	missing := 0
+	for m, offs := range offsets {
+		types := make([]reflect.Type, len(offs))
+		for k, off := range offs {
+			types[k] = typeAt(unsafe.Add(sections[m], off))
+		}
+		for _, t := range types {
+			s := t.String()
+			i, j := 0, len(types)
+			for i < j {
+				h := int(uint(i+j) >> 1)
+				if types[h].String() < s {
+					i = h + 1
+				} else {
+					j = h
+				}
+			}
+			found := false
+			for ; i < len(types) && types[i].String() == s; i++ {
+				found = found || types[i] == t
+			}
+			if !found {
+				missing++
+			}
+		}
+	}
+	if missing > 0 {
+		panic(fmt.Sprintf("typelinks not found by reflect: %d", missing))
+	}
+
+	slice := reflect.MakeSlice(reflect.SliceOf(reflect.TypeOf(ReflectedPath(""))), 0, 0).Interface()
+	if _, ok := slice.([]ReflectedPath); !ok {
+		panic("SliceOf does not give the static type")
+	}
 }
 
 -- recover.go --
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
+
+	"test/main/importedpkg"
 )
 
 func report(name string, r any) {
@@ -866,6 +1970,78 @@ func report(name string, r any) {
 		panic(fmt.Sprintf("%s recovered %v, want boom", name, r))
 	}
 	fmt.Println("ok", name)
+}
+
+// A value whose only route out of its function is panic() crosses the package
+// boundary through the runtime: the deferred recover is the sole reader, and
+// the boxed type exists only in the panicking package.
+type panicCarriedValue struct {
+	PanicCarriedAlpha string
+	PanicCarriedBeta  int
+}
+
+func recoverPanicCarried() {
+	defer func() {
+		value := recover()
+		typ := reflect.TypeOf(value)
+		_, found := typ.FieldByName("PanicCarriedAlpha")
+		out, err := json.Marshal(value)
+		fmt.Printf("panic carried: %s %s %v %s %v\n", typ.Name(), typ.Field(0).Name, found, out, err)
+	}()
+	panic(panicCarriedValue{PanicCarriedAlpha: "a", PanicCarriedBeta: 4})
+}
+
+type panicGenericValue struct {
+	GenericPanicAlpha string
+}
+
+// A generic function panics with its type parameter, so only the call site
+// knows which concrete type the recovered value has.
+func panicGeneric[T any](value T) {
+	panic(value)
+}
+
+func recoverGenericPanic() {
+	defer func() {
+		value := recover()
+		typ := reflect.TypeOf(value)
+		_, found := typ.FieldByName("GenericPanicAlpha")
+		fmt.Printf("generic panic carried: %s %s %v\n", typ.Name(), typ.Field(0).Name, found)
+	}()
+	panicGeneric(panicGenericValue{GenericPanicAlpha: "g"})
+}
+
+type panicInterfaceValue struct {
+	InterfacePanicAlpha string
+}
+
+// A panicking helper only sees an interface parameter, so the concrete type is
+// boxed at the call site.
+func panicInterface(value any) {
+	panic(value)
+}
+
+func recoverInterfacePanic() {
+	defer func() {
+		value := recover()
+		typ := reflect.TypeOf(value)
+		_, found := typ.FieldByName("InterfacePanicAlpha")
+		fmt.Printf("interface panic carried: %s %s %v\n", typ.Name(), typ.Field(0).Name, found)
+	}()
+	panicInterface(panicInterfaceValue{InterfacePanicAlpha: "i"})
+}
+
+// The same route must work when the panicking package is the one that declares
+// the type, so the recording cannot live in the recovering package.
+func recoverDependencyPanic() {
+	defer func() {
+		value := recover()
+		typ := reflect.TypeOf(value)
+		_, found := typ.FieldByName("DepPanicAlpha")
+		out, err := json.Marshal(value)
+		fmt.Printf("dependency panic carried: %s %s %v %s %v\n", typ.Name(), typ.Field(0).Name, found, out, err)
+	}()
+	importedpkg.PanicWithOwnType()
 }
 
 type recoverReceiver struct{}
@@ -886,20 +2062,279 @@ func checkReflectedRecover() {
 		defer f()
 		panic("boom")
 	}()
+	recoverPanicCarried()
+	recoverGenericPanic()
+	recoverInterfacePanic()
+	recoverDependencyPanic()
+}
+-- ormapi/ormapi.go --
+package ormapi
+
+type Migrator interface{ AutoMigrate(...any) error }
+type DB struct{ migrator Migrator }
+
+func New(m Migrator) *DB { return &DB{migrator: m} }
+func (db *DB) AutoMigrate(models ...any) error {
+	return db.forward(models...)
+}
+func (db *DB) forward(models ...any) error {
+	return db.migrator.AutoMigrate(models...)
+}
+
+type Inspector interface {
+	First(any, any)
+	Second(any, any)
+}
+type Merger interface{ Merge(any, any) }
+
+func Inspect(i Inspector, a, unusedA, unusedB, b any) { i.First(a, unusedA); i.Second(unusedB, b) }
+-- migrate/migrate.go --
+package migrate
+
+import (
+	"fmt"
+	"reflect"
+)
+
+type Migrator interface{ AutoMigrate(...any) error }
+type Inspector struct{}
+
+func (Inspector) First(a, b any)  { _ = reflect.TypeOf(a) }
+func (Inspector) Second(a, b any) { _ = reflect.TypeOf(b) }
+
+type migrator struct{}
+
+func Get() Migrator { return migrator{} }
+
+func (migrator) AutoMigrate(models ...any) error { return parseModels(models...) }
+func parseModels(models ...any) error {
+	var parse func(any) error
+	parse = func(model any) error {
+		if model == nil {
+			return parse(&struct{}{}) // recursive closure, as in GORM's ReorderModels
+		}
+		t := reflect.TypeOf(model).Elem()
+		if t.Name() == "ForeignPerson" {
+			return nil
+		}
+		if t.Name() != "ForeignAccount" {
+			return fmt.Errorf("unexpected model %s", t.Name())
+		}
+		field, ok := t.FieldByName("Person")
+		if !ok {
+			return fmt.Errorf("missing Person")
+		}
+		if _, ok := field.Type.FieldByName("AccountID"); !ok {
+			return fmt.Errorf("missing AccountID")
+		}
+		return nil
+	}
+	for _, model := range reorder(models) {
+		if err := parse(model); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reorder(models []any) []any { return models }
+-- migrateother/migrate.go --
+package migrateother
+
+import (
+	"reflect"
+	"test/main/ormapi"
+)
+
+type Inspector struct{}
+
+func (Inspector) Merge(a, b any) { _ = reflect.TypeOf(b) }
+
+var _ ormapi.Merger = Inspector{}
+-- migratefirst/migrate.go --
+package migratefirst
+
+import (
+	"reflect"
+	"test/main/ormapi"
+)
+
+type Inspector struct{}
+
+func (Inspector) Merge(a, b any) { _ = reflect.TypeOf(a) }
+
+var _ ormapi.Merger = Inspector{}
+-- recursive_generic.go --
+package main
+
+type RecursiveGenericReflect[T any] struct {
+	RecursiveGenericName T
+}
+
+func (RecursiveGenericReflect[T]) RecurField[E any](fn func(*T) *E) *RecursiveGenericReflect[E] {
+	return nil
+}
+
+type RecursiveGenericArg struct{ RecursiveGenericArgName string }
+-- foreignstore/foreign.go --
+package foreignstore
+
+// Box is this package's own struct type. Its Value field carries an interface
+// value, so the concrete type behind it is only known at the caller which
+// stored into it.
+type Box struct {
+	Value any
+	Note  string
+}
+
+// Set stores the value through a method receiver.
+func (b *Box) Set(v any) { b.Value = v }
+
+// Cache is this package's own slice of interface values.
+var Cache []any
+
+// Index holds interface values in this package's own map.
+var Index = map[string]any{}
+
+// Push appends the value to the package's slice.
+func Push(v any) { Cache = append(Cache, v) }
+
+// Put stores the value in the package's map.
+func Put(v any) { Index["k"] = v }
+
+// Identity returns its argument unchanged.
+func Identity(v any) any { return v }
+
+// Wrap returns a struct whose field carries the value it was given.
+func Wrap(v any) Box { return Box{Value: v} }
+
+// HolderBox is a second struct type of this package, so a value stored into
+// its field is a different position than Box.Value.
+type HolderBox struct {
+	Value any
+	Note  string
+}
+
+// Holder is a package-level struct this package fills through a function.
+var Holder HolderBox
+
+// SetHolder stores the value in the package-level struct.
+func SetHolder(v any) { Holder.Value = v }
+
+-- foreign_store.go --
+package main
+
+import (
+	"fmt"
+	"reflect"
+
+	"test/main/foreignstore"
+)
+
+// These types are declared here, but only another package stores them, so the
+// package that reflects on them has to learn the store from that package's
+// summary.
+type foreignFieldPayload struct {
+	ForeignAlpha string
+	ForeignBeta  int
+}
+
+type foreignSlicePayload struct {
+	ForeignGamma string
+	ForeignDelta int
+}
+
+type foreignMapPayload struct {
+	ForeignEpsilon string
+	ForeignZeta    int
+}
+
+type foreignPassPayload struct {
+	ForeignIota  string
+	ForeignKappa int
+}
+
+type foreignWrapPayload struct {
+	ForeignWrapAlpha string
+	ForeignWrapBeta  int
+}
+
+type foreignHolderPayload struct {
+	ForeignHolderAlpha string
+	ForeignHolderBeta  int
+}
+
+func checkForeignStores() {
+	box := &foreignstore.Box{}
+	box.Set(foreignFieldPayload{ForeignAlpha: "a", ForeignBeta: 1})
+	reportForeign("field", box.Value, "ForeignAlpha")
+
+	foreignstore.Push(foreignSlicePayload{ForeignGamma: "g", ForeignDelta: 2})
+	reportForeign("slice", foreignstore.Cache[0], "ForeignGamma")
+
+	foreignstore.Put(foreignMapPayload{ForeignEpsilon: "e", ForeignZeta: 3})
+	reportForeign("map", foreignstore.Index["k"], "ForeignEpsilon")
+
+	reportForeign("pass", foreignstore.Identity(foreignPassPayload{ForeignIota: "i", ForeignKappa: 4}), "ForeignIota")
+
+	reportForeign("wrap", foreignstore.Wrap(foreignWrapPayload{ForeignWrapAlpha: "w", ForeignWrapBeta: 5}).Value, "ForeignWrapAlpha")
+
+	foreignstore.SetHolder(foreignHolderPayload{ForeignHolderAlpha: "h", ForeignHolderBeta: 6})
+	reportForeign("holder", foreignstore.Holder.Value, "ForeignHolderAlpha")
+}
+
+func reportForeign(route string, value any, field string) {
+	t := reflect.TypeOf(value)
+	f, ok := t.FieldByName(field)
+	fmt.Printf("foreign store %s: type=%s field=%s ok=%v\n", route, t.Name(), f.Name, ok)
 }
 
 -- main.stdout --
 M called
 ok MakeFunc
 ok Method
+panic carried: panicCarriedValue PanicCarriedAlpha true {"PanicCarriedAlpha":"a","PanicCarriedBeta":4} <nil>
+generic panic carried: panicGenericValue GenericPanicAlpha true
+interface panic carried: panicInterfaceValue InterfacePanicAlpha true
+dependency panic carried: PanicOwnType DepPanicAlpha true {"DepPanicAlpha":"dep"} <nil>
 9000
 {5 0 {}}
 ReflectTypeOf
 ReflectTypeOfIndirect
 ForeignNamedType
+typefor direct: TypeForDirect DirectField
+typefor wrapper: TypeForWrapped WrappedField
+typefor closure: TypeForClosure ClosureField
+typefor slice: TypeForSlice SliceField
+typefor foreign: TypeForForeign ForeignField
+typefor foreign struct: TypeForForeignStruct[main.TypeForPairArg] ForeignField
+typefor foreign arg: TypeForPairArg PairArgField
+typefor pair: TypeForPair[main.TypeForPairArg,main.TypeForWrapped] PairFirst
+typefor pair arg: TypeForPairArg PairArgField
+typefor generic method: TypeForMethodField MethodValueField
+typeof generic method: TypeOfMethodField MethodValueField
+typefor generic method pointer: TypeForMethodPointerField MethodValueField
+typeof generic method two params: TypeOfMethodTwoField MethodArgField
+typefor generic method foreign: TypeForMethodForeignField MethodValueField
+typeof generic method foreign: TypeOfMethodForeignField MethodArgField
+map key: MapKeyReflect KeyName
+func arg: FuncArgReflect ArgName
+method arg: MethodArgReflect MethodArgName
+method result: MethodResultReflect MethodResultName
+method iface arg: MethodIfaceArgReflect MethodIfaceArgName
+unnamed iface result: UnnamedIfaceResultReflect UnnamedIfaceResultName
+unnamed iface struct: UnnamedIfaceAnonName
+generic method: GenericMethodArgReflect [GenericMethodArgName]
+generic method: GenericMethodOtherArgReflect [GenericMethodOtherArgName]
+generic field: GenericFieldArgReflect [GenericFieldArgName]
+generic field: GenericFieldOtherArgReflect [GenericFieldOtherArgName]
+generic field: GenericFieldArgReflect [ShadowedArgName]
+recursive generic: RecursiveGenericArg RecursiveGenericArgName
 ReflectValueOf{ExportedField:"abc", unexportedField:""}
 [method: abc]
 {"Foo":3}
+{"PackageField":"package-first"} {"LocalField":"local-second"} local-second
+{"EarlyField":"early-first"} early-first {"LateField":"late-second"}
 Hello Dave.
 name: test value: example port: 8080
 TYPE MyStruct: name=STRING
@@ -917,12 +2352,54 @@ VariadicReflection{ReflectionField:"variadic"}
 *main.StatUser
 *main.StatCompUser
 struct { UnnamedStructField string }
+dynamic func value: dynamic-call
+dynamic interface: dynamic-call
 TypeOfParent's own name: TypeOfParent
 TypeOfParent named: TypeOfNamedField NamedReflectionField
 TypeOfParent embedded: TypeOfEmbeddedField EmbeddedReflectionField
 main.Connection
 {"CallArgPtrField":"ptr"}
 {"CallArgValField":"val"}
+goroutine reflect: goroutine-call
+any table pointer: {"Alpha":"a","Beta":1} <nil>
+cross-package any: {"CrossAlpha":"a","CrossBeta":1} <nil> true "a"
+map any: {"MapAnyAlpha":"a","MapAnyBeta":1} <nil> true "a"
+chan any: {"ChanAnyAlpha":"a","ChanAnyBeta":1} <nil> true "a"
+chan param any: {"ChanParamAlpha":"a","ChanParamBeta":1} <nil> true "a"
+chan closure any: {"ChanClosureAlpha":"a","ChanClosureBeta":1} <nil> true "a"
+chan field any: {"ChanFieldAlpha":"a","ChanFieldBeta":1} <nil> true "a"
+chan map any: {"ChanMapAlpha":"a","ChanMapBeta":1} <nil> true "a"
+chan slice any: {"ChanSliceAlpha":"a","ChanSliceBeta":1} <nil> true "a"
+chan publish any: {"ChanPublishAlpha":"a","ChanPublishBeta":1} <nil> true "a"
+chan generic any: {"ChanGenericAlpha":"a","ChanGenericBeta":1} <nil> true "a"
+chan generic concrete any: {"ChanGenericConcreteAlpha":"a","ChanGenericConcreteBeta":1} <nil> true "a"
+chan generic method any: {"ChanGenericMethodAlpha":"a","ChanGenericMethodBeta":1} <nil> true "a"
+make index any: {"MakeIndexAlpha":"a","MakeIndexBeta":1} <nil> true "a"
+global map key any: {"GlobalMapAlpha":"a","GlobalMapBeta":1} <nil> true "a"
+global map range any: {"GlobalMapAlpha":"a","GlobalMapBeta":1} <nil> true "a"
+local map range any: {"LocalMapRangeAlpha":"a","LocalMapRangeBeta":1} <nil> true "a"
+global chan any: {"GlobalChanAlpha":"a","GlobalChanBeta":1} <nil> true "a"
+closure any: {"ClosureAlpha":"a","ClosureBeta":1} <nil> true "a"
+method closure any: {"MethodClosureAlpha":"a","MethodClosureBeta":1} <nil> true "a"
+sync map any: {"SyncMapAlpha":"a","SyncMapBeta":1} <nil> true "a"
+global sync map any: {"GlobalSyncAlpha":"a","GlobalSyncBeta":1} <nil> true "a"
+field store any: {"FieldStoreAlpha":"a","FieldStoreBeta":1} <nil>
+global struct field any: {"GlobalFieldAlpha":"a","GlobalFieldBeta":1} <nil> true "a"
+map key any: mapKeyRow
+context value any: {"ContextAlpha":"a","ContextBeta":1} <nil> true "a"
+param store any: {"ParamStoreAlpha":"a","ParamStoreBeta":1} <nil> true "a"
+param func store any: {"ParamFuncAlpha":"b","ParamFuncBeta":2} <nil> true "b"
+method global any: {"MethodGlobalAlpha":"a","MethodGlobalBeta":1} <nil> true "a"
+method global map any: {"MethodGlobalMapAlpha":"b","MethodGlobalMapBeta":2} <nil> true "b"
+func global param any: {"FuncGlobalParamAlpha":"c","FuncGlobalParamBeta":3} <nil> true "c"
+method global param any: {"MethodGlobalParamAlpha":"d","MethodGlobalParamBeta":4} <nil> true "d"
+foreign store field: type=foreignFieldPayload field=ForeignAlpha ok=true
+foreign store slice: type=foreignSlicePayload field=ForeignGamma ok=true
+foreign store map: type=foreignMapPayload field=ForeignEpsilon ok=true
+foreign store pass: type=foreignPassPayload field=ForeignIota ok=true
+foreign store wrap: type=foreignWrapPayload field=ForeignWrapAlpha ok=true
+foreign store holder: type=foreignHolderPayload field=ForeignHolderAlpha ok=true
 range defer 2
 range defer 1
 range defer 0
+deferred reflect: deferred-call

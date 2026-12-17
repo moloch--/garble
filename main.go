@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"go/token"
+	"go/types"
 	"go/version"
 	"io"
 	"io/fs"
@@ -94,7 +95,7 @@ var booleanFlags = map[string]bool{
 	"-work":       true,
 	"-x":          true,
 
-	// Test flags (TODO: support its special -args flag)
+	// Test flags.
 	"-artifacts": true,
 	"-benchmem":  true,
 	"-c":         true,
@@ -113,7 +114,7 @@ var booleanFlags = map[string]bool{
 }
 
 var flagSet = flag.NewFlagSet("garble", flag.ExitOnError)
-var rxGarbleFlag = regexp.MustCompile(`-(?:literals|tiny|debug|debugdir|seed)(?:$|=)`)
+var rxGarbleFlag = regexp.MustCompile(`-(?:literals|tiny|debug|debugdir|seed|wordlist)(?:$|=)`)
 
 var (
 	flagLiterals bool
@@ -121,17 +122,19 @@ var (
 	flagDebug    bool
 	flagDebugDir string
 	flagSeed     seedFlag
+	flagWordList string
 	// TODO(pagran): in the future, when control flow obfuscation will be stable migrate to flag
 	flagControlFlow = os.Getenv("GARBLE_EXPERIMENTAL_CONTROLFLOW") == "1"
 
 	// Presumably OK to share fset across packages.
 	fset = token.NewFileSet()
 
-	sharedTempDir = os.Getenv("GARBLE_SHARED")
+	sharedTempDir string
 )
 
 func init() {
 	flagSet.Usage = usage
+	flagSet.StringVar(&flagWordList, "wordlist", "", "Use combinations of words from a newline-separated file for obfuscated names")
 	flagSet.BoolVar(&flagLiterals, "literals", false, "Obfuscate literals and embedded files")
 	flagSet.BoolVar(&flagTiny, "tiny", false, "Optimize for binary size, losing some ability to reverse the process")
 	flagSet.BoolVar(&flagDebug, "debug", false, "Print debug logs to stderr")
@@ -254,7 +257,7 @@ func mainErr(args []string) error {
 	case "build", "test", "run", "install":
 		cmd, err := toolexecCmd(command, args)
 		defer func() {
-			if err := os.RemoveAll(os.Getenv("GARBLE_SHARED")); err != nil {
+			if err := os.RemoveAll(sharedTempDir); err != nil {
 				fmt.Fprintf(os.Stderr, "could not clean up GARBLE_SHARED: %v\n", err)
 			}
 			// skip the trim if we didn't even start a build
@@ -274,6 +277,7 @@ func mainErr(args []string) error {
 		if err != nil {
 			return err
 		}
+		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		log.Printf("calling via toolexec: %s", cmd)
@@ -283,12 +287,18 @@ func mainErr(args []string) error {
 		return restoreDebugDirFromCache()
 
 	case "toolexec":
+		sharedTempDir = os.Getenv("GARBLE_SHARED")
+		methodNamesFile := ""
 		_, tool := filepath.Split(args[0])
 		if runtime.GOOS == "windows" {
 			tool = strings.TrimSuffix(tool, ".exe")
 		}
 		transform := transformMethods[tool]
 		transformed := args[1:]
+		var tf transformer
+		// Certificates must come from this transformation, never an ambient build.
+		os.Unsetenv("GARBLE_LITERAL_INITS") // Clear the retired inline transport too.
+		os.Unsetenv(patcher.LiteralInitsEnv)
 		if transform != nil {
 			startTime := time.Now()
 			log.Printf("transforming %s with args: %s", tool, strings.Join(transformed, " "))
@@ -302,9 +312,8 @@ func mainErr(args []string) error {
 			if len(args) == 2 && args[1] == "-V=full" {
 				return alterToolVersion(tool, args)
 			}
-			var tf transformer
 			toolexecImportPath := os.Getenv("TOOLEXEC_IMPORTPATH")
-			tf.curPkg, _ = sharedCache.ListedPackages.get(toolexecImportPath)
+			tf.curPkg = sharedCache.ListedPackages.getForTool(toolexecImportPath)
 			if tf.curPkg == nil {
 				return fmt.Errorf("TOOLEXEC_IMPORTPATH package not found in listed packages: %s", toolexecImportPath)
 			}
@@ -314,6 +323,10 @@ func mainErr(args []string) error {
 			if transformed, err = transform(&tf, transformed); err != nil {
 				return err
 			}
+			methodNamesFile = tf.compilerMethodNames
+			if methodNamesFile != "" {
+				defer os.Remove(methodNamesFile)
+			}
 			log.Printf("transformed args for %s in %s: %s", tool, debugSince(startTime), strings.Join(transformed, " "))
 		} else {
 			log.Printf("skipping transform on %s with args: %s", tool, strings.Join(transformed, " "))
@@ -321,38 +334,65 @@ func mainErr(args []string) error {
 
 		executablePath := args[0]
 		switch tool {
-		case "compile":
-			pkgPathMap, symbolMap := buildRuntimePkgPathMap(), buildSymbolMap()
-			if pkgPathMap == "" && symbolMap == "" {
+		case "compile", "asm":
+			certificates := make(map[string]string, len(tf.literalGlobalInits))
+			// Libraries and future plugins can reference globals outside this live graph.
+			// Compiler -shared is only PIC, including ordinary Darwin arm64 executables.
+			if tool == "compile" && !sharedCache.strongLiteralInit() {
+				for _, init := range tf.literalGlobalInits {
+					// Aliases can coalesce with another package's BSS definition,
+					// losing the R_KEEP edge that retains the owner's initializer.
+					if tf.linknamedGlobals[tf.info.Defs[init.Global].(*types.Var)] {
+						continue
+					}
+					certificates[init.Global.Name] = init.Factory
+				}
+			}
+			if len(certificates) > 0 {
+				encoded, err := json.Marshal(certificates)
+				if err != nil {
+					return err
+				}
+				// A private per-invocation file survives until the compiler exits.
+				// The root build also removes sharedTempDir after all workers finish.
+				manifest, err := os.CreateTemp(sharedTempDir, "literal-inits-*.json")
+				if err != nil {
+					return fmt.Errorf("cannot create literal init certificate: %w", err)
+				}
+				defer os.Remove(manifest.Name())
+				_, writeErr := manifest.Write(encoded)
+				closeErr := manifest.Close()
+				if writeErr != nil {
+					return fmt.Errorf("cannot write literal init certificate: %w", writeErr)
+				}
+				if closeErr != nil {
+					return fmt.Errorf("cannot close literal init certificate: %w", closeErr)
+				}
+				if err := os.Setenv(patcher.LiteralInitsEnv, manifest.Name()); err != nil {
+					return err
+				}
+			}
+			if sharedCache.RuntimePkgPathMap == "" && sharedCache.SymbolMap == "" && len(certificates) == 0 {
 				break
 			}
-			modifiedPath, err := patcher.PatchCompiler(
+			patch, name := patcher.PatchCompiler, "compiler"
+			if tool == "asm" {
+				patch, name = patcher.PatchAssembler, "assembler"
+			}
+			modifiedPath, err := patch(
 				os.Getenv(patcher.GoSrcEnv), sharedCache.GoEnv.GOROOT,
 				sharedCache.GoEnv.GOVERSION, sharedCache.CacheDir, sharedTempDir,
 			)
 			if err != nil {
-				return fmt.Errorf("cannot get modified compiler: %v", err)
+				return fmt.Errorf("cannot get modified %s: %v", name, err)
 			}
 			executablePath = modifiedPath
-			os.Setenv(patcher.PkgPathMapEnv, pkgPathMap)
-			os.Setenv(patcher.SymbolMapEnv, symbolMap)
-			log.Printf("replaced compiler with: %s", executablePath)
-		case "asm":
-			pkgPathMap, symbolMap := buildRuntimePkgPathMap(), buildSymbolMap()
-			if pkgPathMap == "" && symbolMap == "" {
-				break
+			// The root process wrote both maps before it started `go`; write
+			// them here only when this process did not inherit the paths.
+			if err := writeNameMapFiles(false); err != nil {
+				return err
 			}
-			modifiedPath, err := patcher.PatchAssembler(
-				os.Getenv(patcher.GoSrcEnv), sharedCache.GoEnv.GOROOT,
-				sharedCache.GoEnv.GOVERSION, sharedCache.CacheDir, sharedTempDir,
-			)
-			if err != nil {
-				return fmt.Errorf("cannot get modified assembler: %v", err)
-			}
-			executablePath = modifiedPath
-			os.Setenv(patcher.PkgPathMapEnv, pkgPathMap)
-			os.Setenv(patcher.SymbolMapEnv, symbolMap)
-			log.Printf("replaced assembler with: %s", executablePath)
+			log.Printf("replaced %s with: %s", name, executablePath)
 		case "link":
 			modifiedPath, err := patcher.PatchLinker(
 				sharedCache.GoEnv.GOROOT, sharedCache.GoEnv.GOVERSION,
@@ -365,21 +405,58 @@ func mainErr(args []string) error {
 			os.Setenv(patcher.MagicValueEnv, strconv.FormatUint(uint64(magicValue()), 10))
 			os.Setenv(patcher.EntryOffKeyEnv, strconv.FormatUint(uint64(entryOffKey()), 10))
 			os.Setenv(patcher.TinyEnv, strconv.FormatBool(flagTiny))
-			os.Setenv(patcher.PkgPathMapEnv, buildRuntimePkgPathMap())
-			os.Setenv(patcher.SymbolMapEnv, buildSymbolMap())
 			log.Printf("replaced linker with: %s", executablePath)
 		}
 
 		cmd := exec.Command(executablePath, transformed...)
+		cmd.Env = append(cmd.Environ(), patcher.MethodMapEnv+"="+methodNamesFile)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
+		if tool != "compile" && tool != "asm" && tool != "link" {
+			return cmd.Run()
+		}
+		if err := runTool(cmd); err != nil {
 			return err
+		}
+		if tool == "compile" && len(tf.curPkgCache.ReflectObjectNames) > 0 {
+			archive := flagValue(transformed, "-linkobj")
+			if archive == "" {
+				archive = flagValue(transformed, "-o")
+			}
+			return appendReflectArchiveMember(archive, tf.curPkgCache.ReflectObjectNames)
 		}
 		return nil
 	default:
 		return fmt.Errorf("unknown command: %q", command)
 	}
+}
+
+// writeNameMapFiles writes the package-path and symbol maps that the patched
+// compiler, assembler and linker resolve names with, and points their
+// environment variables at the files. A complete map cannot travel in the
+// environment itself: execve limits a single string to MAX_ARG_STRLEN, and
+// -wordlist makes the generated names, and with them the symbol map, user-sized.
+//
+// The root process writes both files once before it starts `go`, so every
+// toolexec and tool process inherits the paths. A toolexec process that did not
+// inherit them writes its own copy from the shared cache.
+func writeNameMapFiles(overwrite bool) error {
+	for _, m := range []struct{ env, name, value string }{
+		{patcher.PkgPathMapEnv, "pkgpath-map.txt", sharedCache.RuntimePkgPathMap},
+		{patcher.SymbolMapEnv, "symbol-map.txt", sharedCache.SymbolMap},
+	} {
+		if m.value == "" || (!overwrite && os.Getenv(m.env) != "") {
+			continue
+		}
+		path := filepath.Join(sharedTempDir, m.name)
+		if err := os.WriteFile(path, []byte(m.value), 0o600); err != nil {
+			return fmt.Errorf("cannot write %s: %w", m.name, err)
+		}
+		if err := os.Setenv(m.env, path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // patchedLinkerDone is closed once startPatchingLinker's work has finished.
@@ -419,6 +496,10 @@ func waitForPatchedLinker() {
 // Note that it uses and modifies global state; in general, it should only be
 // called once from mainErr in the top-level garble process.
 func toolexecCmd(command string, args []string) (*exec.Cmd, error) {
+	var testArgs []string
+	if command == "test" {
+		args, testArgs = splitTestArgs(args)
+	}
 	// Split the flags from the package arguments, since we'll need
 	// to run 'go list' on the same set of packages.
 	flags, args := splitFlagsFromArgs(args)
@@ -476,24 +557,46 @@ This command wraps "go %s". Below is its help:
 	// Here is the only place we initialize the cache.
 	// The sub-processes will parse it from a shared file.
 	sharedCache = &sharedCacheType{ListedPackages: newListedPackages()}
+	if flagWordList != "" {
+		data, err := os.ReadFile(flagWordList)
+		if err != nil {
+			return nil, fmt.Errorf("wordlist: %w", err)
+		}
+		words, count, err := parseWordList(string(data))
+		if err != nil {
+			return nil, err
+		}
+		sharedCache.Words, sharedCache.WordCount = words, count
+	}
 
 	// Note that we also need to pass build flags to 'go list', such
 	// as -tags.
 	allFlags := append(append([]string(nil), flags...), trailingFlags...)
 	sharedCache.ForwardBuildFlags, _ = filterForwardBuildFlags(allFlags)
-	if flagLiterals {
-		for value := range flagValues(allFlags, "-ldflags") {
-			if value = strings.TrimSpace(value); value != "" && !strings.HasPrefix(value, "-") {
-				return nil, fmt.Errorf("package patterns in -ldflags are not supported with -literals; use unpatterned flags and build commands separately")
-			}
-		}
-	}
 	if command == "test" {
 		sharedCache.ForwardBuildFlags = append(sharedCache.ForwardBuildFlags, "-test")
+		// cmd/go enables coverage for -coverprofile by itself, without -cover,
+		// and then instruments the package and links runtime/coverage. The
+		// listing has to request that same coverage import graph; otherwise
+		// runtime/coverage is compiled without any listing entry and the build
+		// fails with "TOOLEXEC_IMPORTPATH package not found in listed packages".
+		if hasCoverProfileFlag(allFlags) && !hasCoverBuildFlag(sharedCache.ForwardBuildFlags) {
+			sharedCache.ForwardBuildFlags = append(sharedCache.ForwardBuildFlags, "-cover")
+		}
 	}
 
 	if err := fetchGoEnv(); err != nil {
 		return nil, err
+	}
+
+	if flagLiterals {
+		// cmd/go applies GOFLAGS to the build as well, so both sources of
+		// -ldflags values must be unpatterned for the values to be injected.
+		for value := range flagValues(effectiveBuildFlags(sharedCache.GoEnv.GOFLAGS, sharedCache.ForwardBuildFlags), "-ldflags") {
+			if value = strings.TrimSpace(value); value != "" && !strings.HasPrefix(value, "-") {
+				return nil, fmt.Errorf("package patterns in -ldflags are not supported with -literals; use unpatterned flags and build commands separately")
+			}
+		}
 	}
 
 	if !goVersionOK() {
@@ -563,22 +666,41 @@ This command wraps "go %s". Below is its help:
 			}
 		}
 	}
-	if listErr := appendListedPackages(listArgs, true); listErr != nil {
-		// A Go tool which can't be run at all fails here as well as in the
-		// background fetch above; prefer that error, as it is the root cause.
-		if err := <-binaryContentID; err != nil {
-			return nil, err
-		}
-		return nil, listErr
-	}
-
-	// Now that we have both halves, hash each package's action ID with ours.
+	listErr := appendListedPackages(listArgs, true, false)
+	// A Go tool which can't be run at all fails here as well as in the
+	// background fetch above; prefer that error, as it is the root cause.
 	if err := <-binaryContentID; err != nil {
 		return nil, err
 	}
+	// A package which does not build is one package's result under `go test`,
+	// which runs and reports the rest of the pattern; only a build command
+	// fails as a whole. Let the go command report it in the test case.
+	if listErr != nil && command != "test" {
+		return nil, listErr
+	}
+
+	if sharedCache.MainLinknameTargets, err = mainLinknameTargets(); err != nil {
+		return nil, err
+	}
+
+	// Foreign linkname targets are naming dependencies even when Go does not
+	// import them. Hash their original identities before computing ours.
+	sharedCache.LinknameActionID = linknameActionID()
+
+	// Now that we have both halves, hash each package's action ID with ours.
 	for _, lpkg := range sharedCache.ListedPackages.all() {
 		if lpkg.BuildID != "" {
 			lpkg.GarbleActionID = addGarbleToHash(decodeBuildIDHash(splitActionID(lpkg.BuildID)))
+		}
+	}
+
+	if command != "list" {
+		sharedCache.RuntimePkgPathMap = buildRuntimePkgPathMap()
+		sharedCache.SymbolMap = buildSymbolMap()
+		// Write the maps once for the whole build; each tool process inherits
+		// the paths, as a complete map cannot travel in the environment.
+		if err := writeNameMapFiles(true); err != nil {
+			return nil, err
 		}
 	}
 
@@ -640,16 +762,12 @@ This command wraps "go %s". Below is its help:
 	if flagControlFlow {
 		goArgs = append(goArgs, "-debug-actiongraph", filepath.Join(sharedTempDir, actionGraphFileName))
 	}
-	if flagDebugDir != "" {
-		needsRebuild, err := debugDirNeedsRebuild()
-		if err != nil {
-			return nil, err
-		}
-		if needsRebuild {
-			// Warm up debugdir cache entries on first run.
-			// Subsequent runs can reuse cache and avoid forcing rebuilds.
-			goArgs = append(goArgs, "-a")
-		}
+	needsRebuild, err := debugDirNeedsRebuild()
+	if err != nil {
+		return nil, err
+	}
+	if needsRebuild {
+		goArgs = append(goArgs, "-a")
 	}
 	if command == "test" {
 		// vet is generally not useful on obfuscated code; keep it
@@ -658,8 +776,50 @@ This command wraps "go %s". Below is its help:
 	}
 	goArgs = append(goArgs, flags...)
 	goArgs = append(goArgs, args...)
+	goArgs = append(goArgs, testArgs...)
 
 	return exec.Command("go", goArgs...), nil
+}
+
+// splitTestArgs separates the explicit pass-through arguments, keeping the
+// separator so cmd/go can pass the rest to the test binary verbatim.
+func splitTestArgs(args []string) (goArgs, testArgs []string) {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-args", "--args", "--":
+			return args[:i:i], args[i:]
+		}
+		name := args[i]
+		if strings.HasPrefix(name, "--") {
+			name = name[1:]
+		}
+		if strings.Contains(name, "=") || booleanFlags[name] {
+			continue
+		}
+		// A known flag can take a value that looks like a separator.
+		if _, ok := forwardBuildFlags[name]; ok {
+			i++
+			continue
+		}
+		switch name {
+		case "-exec", "-o", "-vet", "-debug-actiongraph", "-debug-runtime-trace", "-debug-trace":
+			i++
+			continue
+		}
+		testName, isFlag := strings.CutPrefix(name, "-")
+		if !isFlag {
+			continue
+		}
+		testName = strings.TrimPrefix(testName, "test.")
+		switch testName {
+		case "bench", "benchtime", "blockprofile", "blockprofilerate", "count", "coverprofile",
+			"cpu", "cpuprofile", "fuzz", "fuzzminimizetime", "fuzztime", "list", "memprofile",
+			"memprofilerate", "mutexprofile", "mutexprofilefraction", "outputdir", "parallel",
+			"run", "shuffle", "skip", "timeout", "trace":
+			i++
+		}
+	}
+	return args, nil
 }
 
 type seedFlag struct {
@@ -780,6 +940,9 @@ garble accepts the following flags before a command:
 	fmt.Fprint(os.Stderr, `
 
 For more information, see https://github.com/burrowers/garble.
+
+We use the #garble channel on the zeitgeist Discord to chat:
+	https://discord.gg/pKxTR6gCYX
 `[1:])
 }
 
@@ -814,6 +977,32 @@ func filterForwardBuildFlags(flags []string) (filtered []string, firstUnknown st
 		}
 	}
 	return filtered, firstUnknown
+}
+
+// hasCoverProfileFlag reports whether args ask the test binary to write a
+// coverage profile. cmd/go enables coverage for that request on its own, so it
+// changes the imports of the build even when no coverage build flag is passed.
+func hasCoverProfileFlag(args []string) bool {
+	for _, arg := range args {
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if name == "coverprofile" || name == "test.coverprofile" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasCoverBuildFlag reports whether one of the forwarded build flags already
+// enables coverage, in which case the listing needs no extra -cover.
+func hasCoverBuildFlag(flags []string) bool {
+	for _, arg := range flags {
+		name, _, _ := strings.Cut(arg, "=")
+		switch strings.TrimLeft(name, "-") {
+		case "cover", "covermode", "coverpkg":
+			return true
+		}
+	}
+	return false
 }
 
 // rejectUnknownBuildFlags errors on the first non-build flag in flags, if any.
@@ -880,25 +1069,40 @@ func flagValue(flags []string, name string) string {
 	return lastVal
 }
 
+// effectiveBuildFlags returns the build flags which cmd/go applies to this
+// command: the ones from GOFLAGS first, then the forwarded command-line flags.
+// A repeated flag such as -ldflags takes its last value, so the command line
+// still overrides GOFLAGS as it does for cmd/go.
+//
+// GOFLAGS is deliberately not added to ForwardBuildFlags, since cmd/go applies
+// those flags on its own and would otherwise receive them twice.
+func effectiveBuildFlags(goflags string, forward []string) []string {
+	fromEnv, err := cmdgoQuotedSplit(goflags)
+	if err != nil || len(fromEnv) == 0 {
+		// Without GOFLAGS there is nothing to prepend. A malformed value is
+		// reported by cmd/go itself.
+		return forward
+	}
+	for i, arg := range fromEnv {
+		if strings.HasPrefix(arg, "--") {
+			fromEnv[i] = arg[1:] // cmd/go accepts "--name" as well as "-name"
+		}
+	}
+	return append(fromEnv, forward...)
+}
+
 // flagValues retrieves all the values for a flag such as "-foo", like
 // flagValue. The difference is that it allows handling complex flags, such as
 // those whose values compose a list.
 func flagValues(flags []string, name string) iter.Seq[string] {
 	return func(yield func(string) bool) {
 		for i, arg := range flags {
-			if val, ok := strings.CutPrefix(arg, name+"="); ok {
-				// -name=value
-				if !yield(val) {
-					return
-				}
+			val, ok := strings.CutPrefix(arg, name+"=") // -name=value
+			if arg == name && i+1 < len(flags) {        // -name value
+				val, ok = flags[i+1], true
 			}
-			if arg == name { // -name ...
-				if i+1 < len(flags) {
-					// -name value
-					if !yield(flags[i+1]) {
-						return
-					}
-				}
+			if ok && !yield(val) {
+				return
 			}
 		}
 	}
@@ -926,7 +1130,7 @@ func flagSetValue(flags []string, name, value string) []string {
 func fetchGoEnv() error {
 	out, err := exec.Command("go", "env", "-json",
 		// Keep in sync with [sharedCacheType.GoEnv].
-		"GOOS", "GOARCH", "GOMOD", "GOVERSION", "GOROOT",
+		"GOOS", "GOARCH", "GOMOD", "GOVERSION", "GOROOT", "GOFLAGS",
 	).Output()
 	if err != nil {
 		// TODO: cover this in the tests.
@@ -941,6 +1145,23 @@ To install Go, see: https://go.dev/doc/install
 	if err := json.Unmarshal(out, &sharedCache.GoEnv); err != nil {
 		return fmt.Errorf(`cannot unmarshal from "go env -json": %w`, err)
 	}
+	var envFlags struct{ GOFLAGS string }
+	if err := json.Unmarshal(out, &envFlags); err != nil {
+		return fmt.Errorf(`cannot unmarshal GOFLAGS: %w`, err)
+	}
+	flags, err := cmdgoQuotedSplit(envFlags.GOFLAGS)
+	if err != nil {
+		return fmt.Errorf("cannot parse GOFLAGS: %w", err)
+	}
+	// Persist effective safety flags for workers, with command-line flags last.
+	var safetyFlags []string
+	for _, flag := range flags {
+		flag = "-" + strings.TrimLeft(flag, "-")
+		if strings.HasPrefix(flag, "-buildmode=") || flag == "-linkshared" || strings.HasPrefix(flag, "-linkshared=") {
+			safetyFlags = append(safetyFlags, flag)
+		}
+	}
+	sharedCache.ForwardBuildFlags = append(safetyFlags, sharedCache.ForwardBuildFlags...)
 	// TODO: remove once https://github.com/golang/go/issues/75953 is fixed,
 	// such that `go env GOVERSION` can always be parsed by go/version.
 	sharedCache.GoEnv.GOVERSION, _, _ = strings.Cut(sharedCache.GoEnv.GOVERSION, " ")
