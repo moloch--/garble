@@ -44,11 +44,6 @@ jobs:
       with:
         go-version: ${{ matrix.go-version }}
         cache: false
-    - uses: namespacelabs/nscloud-cache-action@v1
-      with:
-        cache: |
-          go
-          ${{ matrix.os == 'ubuntu-latest' && 'apt' || '' }}
     # The RISC-V deferreturn regression runs only when qemu-riscv64 is available.
     # Install it on the full Linux test job so the runtime assertion cannot be skipped.
     - if: matrix.os == 'ubuntu-latest'
@@ -100,9 +95,6 @@ jobs:
       with:
         go-version: 1.27.x
         cache: false
-    - uses: namespacelabs/nscloud-cache-action@v1
-      with:
-        cache: go
     - run: go test -short ./...
 
   # Only run the short tests with -race, because otherwise the overhead is too much.
@@ -118,9 +110,6 @@ jobs:
       with:
         go-version: 1.27.x
         cache: false
-    - uses: namespacelabs/nscloud-cache-action@v1
-      with:
-        cache: go
     - run: go test -short -race ./...
 
   test-third-party:
@@ -131,8 +120,5 @@ jobs:
       with:
         go-version: 1.27.x
         cache: false
-    - uses: namespacelabs/nscloud-cache-action@v1
-      with:
-        cache: go
     - run: go install
     - run: ./scripts/check-third-party.sh
