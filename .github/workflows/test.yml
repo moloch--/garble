@@ -36,7 +36,7 @@ jobs:
         #  * Linux (amd64, Ubuntu 26.04): 16 vCPU, 32 GB RAM
         #  * Windows (amd64, Server 2022): 16 vCPU, 32 GB RAM
         #  * macOS (arm64, Tahoe 26): 12 vCPU, 28 GB RAM
-        os: [namespace-profile-linux, namespace-profile-macos, namespace-profile-windows]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
     - uses: namespacelabs/nscloud-checkout-action@v9
@@ -48,10 +48,10 @@ jobs:
       with:
         cache: |
           go
-          ${{ matrix.os == 'namespace-profile-linux' && 'apt' || '' }}
+          ${{ matrix.os == 'ubuntu-latest' && 'apt' || '' }}
     # The RISC-V deferreturn regression runs only when qemu-riscv64 is available.
     # Install it on the full Linux test job so the runtime assertion cannot be skipped.
-    - if: matrix.os == 'namespace-profile-linux'
+    - if: matrix.os == 'ubuntu-latest'
       run: |
         sudo apt-get update
         sudo apt-get install -y qemu-user
@@ -74,13 +74,13 @@ jobs:
 
     # Static checks from this point forward. Only run on one Go version and on
     # linux, since it's the fastest platform, and the tools behave the same.
-    - if: matrix.os == 'namespace-profile-linux' && matrix.go-version == '1.27.x'
+    - if: matrix.os == 'ubuntu-latest' && matrix.go-version == '1.27.x'
       run: ./scripts/crlf-test.sh
-    - if: matrix.os == 'namespace-profile-linux' && matrix.go-version == '1.27.x'
+    - if: matrix.os == 'ubuntu-latest' && matrix.go-version == '1.27.x'
       run: diff <(echo -n) <(gofmt -d .)
-    - if: matrix.os == 'namespace-profile-linux' && matrix.go-version == '1.27.x'
+    - if: matrix.os == 'ubuntu-latest' && matrix.go-version == '1.27.x'
       run: go vet ./...
-    - if: matrix.os == 'namespace-profile-linux' && matrix.go-version == '1.27.x'
+    - if: matrix.os == 'ubuntu-latest' && matrix.go-version == '1.27.x'
       uses: dominikh/staticcheck-action@v1
       with:
         version: "2026.2.2"
@@ -91,7 +91,7 @@ jobs:
   # TODO: use CGO_ENABLED=1 once we figure out how to install gcc-multilib,
   # and once gotooltest forwards the value of CGO_ENABLED to the scripts.
   test-386:
-    runs-on: namespace-profile-linux
+    runs-on: ubuntu-latest
     env:
       GOARCH: 386
     steps:
@@ -109,7 +109,7 @@ jobs:
   # We only test on Linux, as races are unlikely to be OS-specific.
   # We use GOAMD64=v3 because that significantly speeds up the race detector.
   test-race:
-    runs-on: namespace-profile-linux
+    runs-on: ubuntu-latest
     env:
       GOAMD64: v3
     steps:
@@ -124,7 +124,7 @@ jobs:
     - run: go test -short -race ./...
 
   test-third-party:
-    runs-on: namespace-profile-linux
+    runs-on: ubuntu-latest
     steps:
     - uses: namespacelabs/nscloud-checkout-action@v9
     - uses: actions/setup-go@v7
