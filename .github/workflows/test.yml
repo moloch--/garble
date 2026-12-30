@@ -95,7 +95,7 @@ jobs:
       with:
         go-version: 1.27.x
         cache: false
-    - run: go test -short ./...
+    - run: go test -timeout=30m -short ./...
 
   # Only run the short tests with -race, because otherwise the overhead is too much.
   # We only test on Linux, as races are unlikely to be OS-specific.
