@@ -26,20 +26,22 @@ func TestToolResponseFilePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := []string{"-I", strings.Repeat("long", 5000), "-o", output, source}
-	encoded, err := cmdgoQuotedJoin(args)
+	previous := sharedTempDir
+	sharedTempDir = dir
+	t.Cleanup(func() { sharedTempDir = previous })
+	cmd := exec.Command(filepath.Join(strings.TrimSpace(string(toolDir)), "compile"), args...)
+	cleanup, err := toolResponseFile(cmd, "compile")
 	if err != nil {
 		t.Fatal(err)
 	}
-	response := filepath.Join(dir, "args.rsp")
-	if err := os.WriteFile(response, []byte(encoded), 0o600); err != nil {
-		t.Fatal(err)
+	defer cleanup()
+	if len(cmd.Args) != 2 || !strings.HasPrefix(cmd.Args[1], "@") {
+		t.Fatal("long tool arguments were not moved into a response file")
 	}
-	cmd := exec.Command(filepath.Join(strings.TrimSpace(string(toolDir)), "compile"), "@"+response)
-	// TODO: preserve the output path when writing tool response files.
-	// The current quoting either fails or writes an archive at a different path.
-	if out, err := cmd.CombinedOutput(); err == nil {
-		if _, err := os.Stat(output); err == nil {
-			t.Fatalf("unexpectedly preserved response-file output path: %s", out)
-		}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compiler response file: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(output); err != nil {
+		t.Fatalf("response file did not preserve output path: %v", err)
 	}
 }
