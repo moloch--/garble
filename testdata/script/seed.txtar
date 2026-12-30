@@ -1,3 +1,5 @@
+env GARBLE_CACHE=${WORK}/g
+
 # Note that in this test we use "! bincmp" on plaintext output files,
 # as a workaround for "cmp" not supporting "! cmp".
 # TODO: now that obfuscation with -seed is deterministic,
