@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/rogpeppe/go-internal/cache"
@@ -44,13 +43,6 @@ func TestPkgCacheMissingBuildID(t *testing.T) {
 					}
 				}
 				computed, err := loadPkgCache(lpkg, nil, nil, nil, nil)
-				// TODO: ignore persistent cache records without an original BuildID.
-				if buildID == "" && seeded {
-					if err == nil || !strings.Contains(err.Error(), "attempted to decode type") {
-						t.Fatalf("expected stale unkeyed record to fail decoding: %v", err)
-					}
-					return
-				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -61,7 +53,7 @@ func TestPkgCacheMissingBuildID(t *testing.T) {
 				} else if !computed.ReflectAPIs["reflect.TypeOf"][0] {
 					t.Fatal("package facts were not computed")
 				}
-				wantPersistent := true // TODO: do not persist packages without a BuildID.
+				wantPersistent := buildID != ""
 				filename, _, err := fsCache.GetFile(lpkg.GarbleActionID)
 				if !seeded && !wantPersistent {
 					if err == nil {

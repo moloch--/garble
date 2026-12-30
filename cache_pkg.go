@@ -306,6 +306,11 @@ func loadPkgCache(lpkg *listedPackage, pkg *types.Package, files []*ast.File, in
 	if err != nil {
 		return pkgCache{}, err
 	}
+	// A synthesized covered test main may lack a BuildID. Its zero action
+	// key is shared by unrelated builds and binaries, so compute it afresh.
+	if lpkg.BuildID == "" {
+		return computePkgCache(fsCache, lpkg, pkg, files, info, ssaPkg)
+	}
 	filename, _, err := fsCache.GetFile(lpkg.GarbleActionID)
 	// Already in the cache; load it directly.
 	if err == nil {
@@ -417,6 +422,9 @@ func computePkgCache(fsCache *cache.Cache, lpkg *listedPackage, pkg *types.Packa
 
 // putPkgCache writes a package's cache entry for later compilations.
 func putPkgCache(fsCache *cache.Cache, lpkg *listedPackage, computed pkgCache) error {
+	if lpkg.BuildID == "" {
+		return nil // there is no original action ID for a persistent cache key
+	}
 	data, err := computed.MarshalMsg(nil)
 	if err != nil {
 		return err
