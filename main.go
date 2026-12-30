@@ -425,6 +425,26 @@ func mainErr(args []string) error {
 			log.Printf("replaced linker with: %s", executablePath)
 		}
 
+		if runtime.GOOS == "windows" && len(strings.Join(transformed, " ")) >= 30000 {
+			joined, err := cmdgoQuotedJoin(transformed)
+			if err != nil {
+				return err
+			}
+			response, err := os.CreateTemp(sharedTempDir, "tool-args-*.txt")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(response.Name())
+			_, writeErr := response.WriteString(joined)
+			closeErr := response.Close()
+			if writeErr != nil {
+				return writeErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			transformed = []string{"@" + response.Name()}
+		}
 		cmd := exec.Command(executablePath, transformed...)
 		cmd.Env = append(cmd.Environ(), patcher.MethodMapEnv+"="+methodNamesFile)
 		cmd.Stdout = os.Stdout
