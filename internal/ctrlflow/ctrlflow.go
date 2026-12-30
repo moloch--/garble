@@ -9,6 +9,7 @@ import (
 	"math"
 	mathrand "math/rand"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -87,15 +88,36 @@ func parseDirective(comment string) (directiveParamMap, bool) {
 	return m, true
 }
 
-// usesRangeFuncDefer reports whether fn, or a function literal inside it, defers
-// inside a range-over-func loop body. go/ssa lowers such a loop with a synthetic
+// HasDirective reports whether any declaration carries a controlflow
+// directive. Preparing a package before SSA construction uses it to decide
+// whether generated references can be affected at all.
+func HasDirective(files []*ast.File) bool {
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			funcDecl, ok := decl.(*ast.FuncDecl)
+			if !ok || funcDecl.Doc == nil || funcDecl.Body == nil {
+				continue
+			}
+			for _, comment := range funcDecl.Doc.List {
+				if _, hasDirective := parseDirective(comment.Text); hasDirective {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// unsupportedRange reports why fn or a nested function needs native range
+// semantics. go/ssa lowers a range-over-func loop with a defer using a synthetic
 // ssa:deferstack() call in the enclosing function and attaches the load of that
 // cell to the deferred call as its DeferStack operand, because the loop body runs
 // in a synthesized function. Neither the intrinsic call nor the operand has a
 // source spelling, and writing the defer back into the body would attach it to
 // that synthesized function instead of the enclosing frame, so the converted
 // program would run the deferred calls at the wrong time.
-func usesRangeFuncDefer(fn *ssa.Function) bool {
+func unsupportedRange(fn *ssa.Function) string {
+	const deferReason = "a defer inside a range-over-func loop body cannot be converted back to source"
 	pending := []*ssa.Function{fn}
 	for len(pending) > 0 {
 		fn := pending[len(pending)-1]
@@ -103,17 +125,41 @@ func usesRangeFuncDefer(fn *ssa.Function) bool {
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
 				switch instr := instr.(type) {
+				case *ssa.Range:
+					if m, ok := ssa2ast.RangeType(instr.X.Type()).(*types.Map); ok && mayContainNaN(m.Key()) {
+						return "map keys may contain NaN and cannot reliably be looked up"
+					}
 				case *ssa.Defer:
 					// An ordinary defer's stack cell is lifted into registers and
 					// its operand cleared; a cell that escaped keeps the operand.
 					if instr.DeferStack != nil {
-						return true
+						return deferReason
 					}
 				case *ssa.Call:
 					if builtin, ok := instr.Call.Value.(*ssa.Builtin); ok && strings.HasPrefix(builtin.Name(), "ssa:") {
-						return true
+						return deferReason
 					}
 				}
+			}
+		}
+	}
+	return ""
+}
+
+// The map iterator looks each key up again to detect deletion. A key
+// containing NaN never compares equal to itself, even before deletion.
+func mayContainNaN(t types.Type) bool {
+	switch t := t.Underlying().(type) {
+	case *types.Basic:
+		return t.Info()&(types.IsFloat|types.IsComplex) != 0
+	case *types.Interface:
+		return true
+	case *types.Array:
+		return t.Len() > 0 && mayContainNaN(t.Elem())
+	case *types.Struct:
+		for field := range t.Fields() {
+			if field.Name() != "_" && mayContainNaN(field.Type()) {
+				return true
 			}
 		}
 	}
@@ -145,6 +191,30 @@ func freshPrefixes(files []*ast.File, pkg *types.Package, local, imp string) (st
 	return local, imp
 }
 
+// generatedFileName returns the basename for the file which holds the converted
+// declarations. The original source files and the generated one are written
+// into the same temporary directory, so the generated name must not collide
+// with any source file basename of the package. The default name is kept unless
+// a source file already uses it.
+func generatedFileName(fset *token.FileSet, files []*ast.File, paths []string) string {
+	used := make(map[string]bool, len(files))
+	for _, file := range files {
+		if f := fset.File(file.Pos()); f != nil {
+			used[strings.ToLower(filepath.Base(f.Name()))] = true
+		}
+	}
+	// An overlay can give a compiler input a different basename from
+	// the one recorded for source positions. Reserve both on every OS.
+	for _, path := range paths {
+		used[strings.ToLower(filepath.Base(path))] = true
+	}
+	name := mergedFileName
+	for suffix := 1; used[strings.ToLower(name)]; suffix++ {
+		name = fmt.Sprintf("%s_%d.go", strings.TrimSuffix(mergedFileName, ".go"), suffix)
+	}
+	return name
+}
+
 // Obfuscate obfuscates control flow of all functions with directive using control flattening.
 // All obfuscated functions are removed from the original file and moved to the new one.
 // Obfuscation can be customized by passing parameters from the directive, example:
@@ -155,9 +225,11 @@ func freshPrefixes(files []*ast.File, pkg *types.Package, local, imp string) (st
 // flatten_passes - controls number of passes of control flow flattening. Have exponential complexity and more than 3 passes are not recommended in most cases.
 // junk_jumps - controls how many junk jumps are added. It does not affect final binary by itself, but together with flattening linearly increases complexity.
 // block_splits - controls number of times largest block must be splitted. Together with flattening improves obfuscation of long blocks without branches.
-func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfRand *mathrand.Rand) (newFileName string, newFile *ast.File, affectedFiles []*ast.File, err error) {
+func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, paths []string, obfRand *mathrand.Rand) (newFileName string, newFile *ast.File, affectedFiles []*ast.File, err error) {
 	var ssaFuncs []*ssa.Function
 	var ssaParams []directiveParamMap
+	var ssaDirectives [][]string
+	initDecls := make(map[*ssa.Function]*ast.FuncDecl)
 	funcConfig := ssa2ast.DefaultConfig()
 	var importNamePrefix string
 
@@ -186,11 +258,8 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 				if ssaFunc == nil {
 					panic("function exists in ast but not found in ssa")
 				}
-				// Such a function cannot be converted back to source without
-				// changing when its deferred calls run, so it keeps its original
-				// body instead of failing the build.
-				if usesRangeFuncDefer(ssaFunc) {
-					fmt.Fprintf(os.Stderr, "control flow obfuscation for %q is skipped: a defer inside a range-over-func loop body cannot be converted back to source\n", ssaFunc)
+				if reason := unsupportedRange(ssaFunc); reason != "" {
+					fmt.Fprintf(os.Stderr, "control flow obfuscation for %q is skipped: %s\n", ssaFunc, reason)
 					continue
 				}
 
@@ -200,6 +269,68 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 				}
 				ssaFuncs = append(ssaFuncs, ssaFunc)
 				ssaParams = append(ssaParams, params)
+				if funcDecl.Recv == nil && funcDecl.Name.Name == "init" {
+					initDecls[ssaFunc] = funcDecl
+				}
+
+				// Compiler directives attach to the declaration they precede,
+				// so they belong on the converted function. Keeping them on
+				// the blanked stub drops their effect, such as the wasm export
+				// or the escape contract, without any diagnostic. A linkname
+				// stays on the blanked declaration: transformLinkname rewrites
+				// its local name there to the converted function's spelling.
+				var directives []string
+				kept := funcDecl.Doc.List[:0]
+				for _, comment := range funcDecl.Doc.List {
+					dir, ok := ast.ParseDirective(token.NoPos, comment.Text)
+					if ok && dir.Tool == "go" && dir.Name != "linkname" && dir.Name != "linknamestd" {
+						directives = append(directives, comment.Text)
+						continue
+					}
+					kept = append(kept, comment)
+				}
+
+				// cmd/compile attaches a pragma written between the func keyword
+				// and the declared name or receiver opening parenthesis to the
+				// declaration, but go/ast leaves that comment in File.Comments
+				// outside Doc. Collect it with the doc directives so the
+				// converted declaration keeps it, and remove it from the file so
+				// printing cannot attach it to the following declaration.
+				headerEnd := funcDecl.Name.Pos()
+				if funcDecl.Recv != nil && funcDecl.Recv.Opening.IsValid() && funcDecl.Recv.Opening < headerEnd {
+					headerEnd = funcDecl.Recv.Opening
+				}
+				for gi := 0; gi < len(file.Comments); gi++ {
+					group := file.Comments[gi]
+					remaining := group.List[:0]
+					for _, comment := range group.List {
+						if !(funcDecl.Pos() < comment.Pos() && comment.Pos() < headerEnd) {
+							remaining = append(remaining, comment)
+							continue
+						}
+						dir, ok := ast.ParseDirective(token.NoPos, comment.Text)
+						if !ok || dir.Tool != "go" {
+							remaining = append(remaining, comment)
+							continue
+						}
+						if dir.Name == "linkname" || dir.Name == "linknamestd" {
+							kept = append(kept, comment)
+						} else {
+							directives = append(directives, comment.Text)
+						}
+					}
+					group.List = remaining
+					if len(group.List) == 0 {
+						file.Comments = append(file.Comments[:gi], file.Comments[gi+1:]...)
+						gi--
+					}
+				}
+
+				funcDecl.Doc.List = kept
+				if len(kept) == 0 {
+					funcDecl.Doc = nil
+				}
+				ssaDirectives = append(ssaDirectives, directives)
 
 				log.Printf("detected function for controlflow %s (params: %v)", funcDecl.Name.Name, params)
 
@@ -224,11 +355,12 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 		return
 	}
 
+	newFileName = generatedFileName(fset, files, paths)
 	newFile = &ast.File{
 		Package: token.Pos(fset.Base()),
 		Name:    ast.NewIdent(files[0].Name.Name),
 	}
-	fset.AddFile(mergedFileName, int(newFile.Package), 1) // required for correct printer output
+	fset.AddFile(newFileName, int(newFile.Package), 1) // required for correct printer output
 
 	imports := make(map[string]string)
 	funcConfig.ImportNameResolver = func(pkg *types.Package) *ast.Ident {
@@ -334,12 +466,33 @@ func Obfuscate(fset *token.FileSet, ssaPkg *ssa.Package, files []*ast.File, obfR
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("controlflow directive on %s: %w", ssaFunc, err)
 		}
+		if directives := ssaDirectives[idx]; len(directives) > 0 {
+			doc := &ast.CommentGroup{}
+			for _, text := range directives {
+				doc.List = append(doc.List, &ast.Comment{Text: text})
+			}
+			astFunc.Doc = doc
+		}
 		if len(prologues) > 0 {
 			astFunc.Body.List = append(prologues, astFunc.Body.List...)
+		}
+		if orig := initDecls[ssaFunc]; orig != nil {
+			// SSA names like init#1 are invalid Go identifiers. Use a fresh
+			// name even when GOGARBLE excludes this package from hashing.
+			astFunc.Name.Name = funcConfig.NamePrefix + "init" + strconv.Itoa(idx)
+
+			// The compiler runs only package-level declarations named init, so
+			// the blanked declaration stays an init that calls the converted
+			// function. Keeping the call at the original declaration's position
+			// preserves the initializer's place in the package initialization
+			// order instead of moving it into the generated file.
+			orig.Name = ast.NewIdent("init")
+			orig.Body = ah.BlockStmt(&ast.ExprStmt{
+				X: &ast.CallExpr{Fun: ast.NewIdent(astFunc.Name.Name)},
+			})
 		}
 		newFile.Decls = append(newFile.Decls, astFunc)
 	}
 
-	newFileName = mergedFileName
 	return
 }

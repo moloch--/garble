@@ -8,19 +8,36 @@ stderr '"test/main.func1" function has no effect on the resulting binary'
 # build, and the golden output below proves the deferred calls still run at the
 # end of the enclosing function.
 stderr 'control flow obfuscation for "test/main\.deferRangeFunction" is skipped: a defer inside a range-over-func loop body cannot be converted back to source'
+stderr 'control flow obfuscation for "test/main\.nanRange" is skipped: map keys may contain NaN'
+stderr 'control flow obfuscation for "test/main\.floatCoreMapRange" is skipped: map keys may contain NaN'
 
 exec ./main
 cmp stderr main.stderr
 
 # simple check to ensure that control flow will work. Must be a minimum of 10 goto's
 grep 'goto _s2a_l10' $WORK/debug/garbled/test/main/GARBLE_controlflow.go
+# The dependency module declares go 1.21, so its flattened loop must keep that
+# module's shared loop-variable semantics instead of Go 1.22 per-iteration ones.
+grep 'goto _s2a_' $WORK/debug/garbled/example.com/oldlang/GARBLE_controlflow.go
 
 # obfuscated function must be removed from original file
 ! grep 'main\(\)' $WORK/debug/garbled/test/main/garble_main.go
 # original file must contains empty function
 grep '\_\(\)' $WORK/debug/garbled/test/main/garble_main.go
 
-# obfuscated file must contains interface for unexported interface emulation
+# Compiler directives on a flattened function move to its generated
+# declaration with the body, or they no longer apply to the function they
+# describe. The blanked stub must not keep them.
+grep '^//go:noinline$' $WORK/debug/garbled/test/main/GARBLE_controlflow.go
+grep '^//go:uintptrescapes$' $WORK/debug/garbled/test/main/GARBLE_controlflow.go
+grep '^//go:nosplit$' $WORK/debug/garbled/test/main/GARBLE_controlflow.go
+grep '^//go:nocheckptr$' $WORK/debug/garbled/test/main/GARBLE_controlflow.go
+! grep '//go:noinline' $WORK/debug/garbled/test/main/garble_main.go
+! grep '//go:uintptrescapes' $WORK/debug/garbled/test/main/garble_main.go
+! grep '//go:nosplit' $WORK/debug/garbled/test/main/garble_main.go
+! grep '//go:nocheckptr' $WORK/debug/garbled/test/main/garble_main.go
+
+# The generated interface for binary.LittleEndian must use obfuscated method names.
 # Both methods use global method hashes for this fixture's fixed seed.
 grep 'LvNmTg\(\) string' $WORK/debug/garbled/test/main/GARBLE_controlflow.go
 ! grep 'GoString\(\) string' $WORK/debug/garbled/test/main/GARBLE_controlflow.go
@@ -52,6 +69,24 @@ stderr 'type test/main/unwritable/other\.rank: type cannot be written from anoth
 stderr 'controlflow directive on test/main/mixed\.main: variable _s2a_[0-9]+'
 stderr 'type test/main/mixed/other\.blob: type cannot be written from another package, and no unnamed equivalent is assignable'
 
+# A cross-block value used both through its method set and as a typed
+# argument needs its exact type: the emulated interface has the method, but it
+# cannot be passed to a parameter of the named type, and the underlying type
+# has no method set. It must fail closed with the documented diagnostic instead
+# of emitting source whose own typecheck reports an unrelated type assertion.
+! exec garble build -o=typedarg-bin$exe ./typedarg
+stderr 'controlflow directive on test/main/typedarg\.work: variable _s2a_[0-9]+'
+stderr 'type test/main/typedarg/other\.blob: type cannot be written from another package, and no unnamed equivalent is assignable'
+
+# A cross-block value used both through its method set and by comparison with
+# nil has no writable declaration either: the emulated interface keeps the
+# method, but an interface holding a typed nil slice is not nil, and the
+# underlying type has no method set. It must fail closed with the documented
+# diagnostic instead of silently changing the comparison result.
+! exec garble build -o=nilcmp-bin$exe ./nilcmp
+stderr 'controlflow directive on test/main/nilcmp\.work: variable _s2a_[0-9]+'
+stderr 'type test/main/nilcmp/other\.blob: type cannot be written from another package, and no unnamed equivalent is assignable'
+
 # An allocation of a slice literal whose element type is an unexported type of
 # another package has no writable declaration either: the generated file would
 # allocate an array of the emulated interface and then convert it back to the
@@ -71,10 +106,15 @@ stderr 'controlflow directive on test/main/allocfield\.main: variable _s2a_[0-9]
 stderr 'type test/main/allocfield/other\.purse: type cannot be written from another package, and no unnamed equivalent is assignable'
 
 # An exported named basic type of another package is writable from the converted
-# file, so a cross-block value of it builds and prints plain Go's result.
+# file, so a cross-block value of it builds and prints plain Go's result. The
+# package also has source files named like the converter's generated file and
+# its next candidate, which must both keep their own names and content.
 exec garble build -o=writable-bin$exe ./writable
 exec ./writable-bin$exe
-stderr '^2$'
+stderr '^2 kept also kept 2 -2$'
+stderr 'alias signature 4 16 21'
+stderr 'alias cross 8 8 6 4'
+stderr '^generic instantiations 15 vdone$'
 
 # The trash generator synthesizes arguments for dependency functions it picks.
 # It must skip a function whose parameter type the generated file cannot write:
@@ -86,12 +126,30 @@ stdout 'trash ok 46'
 
 # A constant stored into a location of an unexported foreign named type is
 # converted by the language, so the generated file keeps it untyped instead of
-# converting it to the emulated interface of the type.
+# converting it to the emulated interface of the type. A select send case
+# converts its constant the same way, for a channel of an unexported named
+# basic type, an unexported named string type and a pointer to an unexported
+# struct type.
 exec garble build -o=stores-bin$exe ./stores
 exec ./stores-bin$exe
 stderr 'store total 22'
+stderr 'full select default'
+stderr 'select sends 8 seven true'
 stderr 'badge total 11 12'
 stderr 'collide p:a r:ok 3 42 global:OK9 IMP3'
+stderr 'promoted foreign 91'
+stderr 'boxed constants true true true true'
+stderr 'constant operands true false true 1 4'
+stderr 'predeclared shadow a 9 2 6 2 6 5 5 2 true false 7 0 0 5'
+stderr 'predeclared shadow b 9 2 10 2 10 2 10 2 8 2 6 0 6 5 7 3 5 2'
+
+# Package-level declarations named like predeclared identifiers shadow the
+# generated file's unqualified references to them. In this package the user
+# code spells no basic type, so the names remain shadowed while the converter
+# still emits them.
+exec garble build -o=predeclared-bin$exe ./predeclared
+exec ./predeclared-bin$exe
+stdout '116 5 16 true false 2.5 111'
 
 # An unexported foreign type with an exported generic method still crosses a
 # block boundary through its ordinary methods: an emulated interface cannot
@@ -103,24 +161,71 @@ stderr 'collide p:a r:ok 3 42 global:OK9 IMP3'
 stderr 'controlflow directive on test/main/foreigncall\.use: variable _s2a_[0-9]+'
 stderr 'type test/main/foreigncall/other\.hidden: type cannot be written from another package, and no unnamed equivalent is assignable'
 
+# A bound method value of the generic method captures the same receiver, so it
+# needs a declaration the interface cannot carry either and must fail closed
+# with the same diagnostic instead of emitting a closure over an interface.
+! exec garble build -o=foreignvalue-bin$exe ./foreignvalue
+stderr 'controlflow directive on test/main/foreignvalue\.use: variable _s2a_[0-9]+'
+stderr 'type test/main/foreignvalue/other\.hidden: type cannot be written from another package, and no unnamed equivalent is assignable'
+
+# -gcflags=-lang overrides the compiler language version for that package, so a
+# flattened loop must use the flag's pre-1.22 shared loop-variable semantics
+# instead of the module's go 1.27 per-iteration ones.
+exec garble -seed=0002deadbeef build -gcflags=test/main/langflag=-lang=go1.21 -o=langflag-bin$exe ./langflag
+exec ./langflag-bin$exe
+stdout '^\[3 3 3\]$'
+
 -- go.mod --
 module test/main
 
 go 1.27
+
+require example.com/oldlang v0.0.0
+
+replace example.com/oldlang => ./oldlang
 -- garble_main.go --
 package main
 
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"hash/crc32"
 	"math"
 	"runtime"
 	"slices"
 	"unsafe"
 
+	"example.com/oldlang"
 	"test/main/named"
 )
+
+// A flattened init keeps an init declaration that calls the converted
+// function, so it runs at its original position in the package initialization
+// order: interleaved plain and flattened initializers must match plain Go.
+var initOrder []string
+
+var initValue = 1
+
+func init() {
+	initOrder = append(initOrder, "plain-1")
+}
+
+//garble:controlflow
+func init() {
+	x := 0
+	for i := 0; i < 3; i++ {
+		if i%2 == 0 {
+			x += i
+		}
+	}
+	initOrder = append(initOrder, fmt.Sprintf("flat-%d", x))
+	initValue = 42
+}
+
+func init() {
+	initOrder = append(initOrder, "plain-2")
+}
 
 //garble:controlflow flatten_passes=0 junk_jumps=max block_splits=max
 func func1() {}
@@ -169,12 +274,46 @@ func ModifyValue() {
 	println("Value of a:", a)
 
 	var up unsafe.Pointer = unsafe.Pointer(p)
+	keepUintptr(uintptr(up))
 
 	var p2 *int = (*int)(up)
 
 	*p2 = 100
 
 	println("New value of a:", a)
+}
+
+//go:noinline
+//go:uintptrescapes
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0
+func keepUintptr(p uintptr) {
+	runtime.KeepAlive(p)
+}
+
+// cmd/compile attaches a pragma written between the func keyword and the name
+// or receiver opening parenthesis to the declaration, though go/ast leaves it
+// outside FuncDecl.Doc. The converted declaration must keep the directive.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0
+func
+//go:nosplit
+betweenDirectives(x int) int {
+	if x > 0 {
+		return x + 1
+	}
+	return x - 1
+}
+
+type betweenDirectivesMethod struct{}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0
+func
+//go:nocheckptr
+(*betweenDirectivesMethod) between(x int) int {
+	if x > 0 {
+		return x + 2
+	}
+	return x - 2
 }
 
 //garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
@@ -203,6 +342,28 @@ func rangeFunction() {
 	for n, label := range pairs {
 		println("pair", n, label)
 	}
+}
+
+// A value-returning return inside a range-over-func loop body spills its
+// result into a compiler-synthesized unnamed local that the iterator callback
+// captures as an empty-named free variable, next to the loop's jump state.
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func rangeReturnFunction(mode bool) int {
+	seq := func(yield func(int) bool) {
+		for i := 1; i <= 6; i++ {
+			if !yield(i) {
+				return
+			}
+		}
+	}
+	n := 0
+	for v := range seq {
+		n += v
+		if mode && v == 2 {
+			return n
+		}
+	}
+	return n
 }
 
 //garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
@@ -318,6 +479,10 @@ func genericBoxCheck() {
 // zeroValues is an array type, so its zero value has to be written as an empty
 // composite literal; there is no nil array value to convert from.
 type zeroValues [3]int
+
+type arr3 [3]int
+
+type arr2 [2]int
 
 // zeroArrayValues materializes zero values of unnamed, named and nested array
 // types, and one behind an interface, inside a flattened function.
@@ -451,6 +616,168 @@ func callerLine() int {
 	return line
 }
 
+// indexArrayTypeParam indexes and writes a type parameter with an array core
+// type. go/ssa represents the addressable array as an allocation of pointer
+// type *A, and Go's pointer-to-array indexing shorthand does not apply to a
+// type parameter, so the generated source has to dereference the allocation.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func indexArrayTypeParam[A ~[3]int](a A) int {
+	a[1] = 7
+	return a[0] + a[1] + a[2]
+}
+
+// sliceArrayTypeParam slices a type parameter with an array core type and
+// writes through the resulting slice.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func sliceArrayTypeParam[A ~[3]int](a A) int {
+	s := a[:]
+	s[2] = 9
+	return len(s) + s[0] + s[2]
+}
+
+// pointerArrayTypeParam indexes and slices a pointer to a type parameter
+// directly; go/ssa lowers both operations to the pointer operand.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func pointerArrayTypeParam[A ~[3]int](p *A) int {
+	(*p)[1] = 4
+	s := (*p)[:]
+	return (*p)[0] + s[1] + s[2]
+}
+
+// localArrayTypeParam indexes a local variable of a type parameter with an
+// array core type, another allocation of pointer type *A.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func localArrayTypeParam[A ~[3]int]() int {
+	var a A
+	a[0] = 5
+	return a[0]
+}
+
+// compositeArrayTypeParam returns a composite literal of a type parameter with
+// an array core type, which go/ssa builds through the same pointer indexing.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func compositeArrayTypeParam[A ~[2]int](a, b int) A {
+	if a > b {
+		return A{a, b}
+	}
+	return A{b, a}
+}
+
+type structParamNamed struct {
+	A int
+	B string
+}
+
+type structParamString struct{ A int }
+
+func (s structParamString) String() string { return fmt.Sprint(s.A) }
+
+type structParamBox[T any] struct{ N int }
+
+// structCompositeParam returns composite literals of a type parameter with a
+// struct core type. go/ssa lowers the literal to an allocation of *T and field
+// address stores, and Go rejects selectors on a type parameter or a pointer to
+// one, so the generated source has to use the core struct and convert back.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func structCompositeParam[T ~struct {
+	A int
+	B string
+}](a int) T {
+	if a > 0 {
+		return T{A: a, B: "pos"}
+	}
+	return T{a, "neg"}
+}
+
+// structCompositeLocal assigns a composite literal of a struct-core type
+// parameter to a local variable in more than one branch.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func structCompositeLocal[T ~struct {
+	A int
+	B string
+}](a int) T {
+	v := T{A: a, B: "init"}
+	if a > 0 {
+		v = T{A: a + 2, B: "changed"}
+	}
+	return v
+}
+
+// structCompositePtr returns the address of a composite literal of a
+// struct-core type parameter.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func structCompositePtr[T ~struct{ A int }](a int) *T {
+	if a > 1 {
+		return &T{A: a}
+	}
+	return &T{A: 1}
+}
+
+// structCompositeEmbedded builds a composite literal with an embedded field.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func structCompositeEmbedded[T ~struct {
+	structParamNamed
+	C int
+}](a int) T {
+	if a > 0 {
+		return T{structParamNamed: structParamNamed{A: a, B: "emb"}, C: a + 1}
+	}
+	return T{}
+}
+
+// structCompositeMethod instantiates a constraint that also carries a method.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func structCompositeMethod[T interface {
+	~struct{ A int }
+	String() string
+}](a int) T {
+	if a > 0 {
+		return T{A: a}
+	}
+	return T{}
+}
+
+// structCompositeArray builds composite literals of a struct-core type
+// parameter as elements of a concrete array.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func structCompositeArray[T ~struct{ A int }](a int) [2]T {
+	if a > 0 {
+		return [2]T{{A: a}, {A: a + 1}}
+	}
+	return [2]T{}
+}
+
+// Make uses a generic method's own struct-core type parameter.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func (b structParamBox[T]) Make[A ~struct{ X int }]() A {
+	if b.N > 0 {
+		return A{X: b.N}
+	}
+	return A{}
+}
+
+type structParamRecv[T ~struct{ A int }] struct{ N int }
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func (r structParamRecv[T]) Make() T {
+	if r.N > 0 {
+		return T{A: r.N}
+	}
+	return T{}
+}
+
 // crossBlockForeignValue keeps values of unexported foreign named types across
 // a block boundary. The generated declaration has to name a type the value is
 // assignable to, and an empty emulated interface would keep nothing but method
@@ -496,6 +823,39 @@ func crossBlockMethodSetValue(pick bool) int {
 	return sized.Size()
 }
 
+// crossBlockNilComparisonValue also keeps a value of an unexported foreign
+// named type across a block boundary, but compares it only with nil. No method
+// call crosses the boundary, so the underlying slice type is the declaration
+// that keeps the comparison and builds.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func crossBlockNilComparisonValue(pick bool) bool {
+	sized := named.MakeSized(9)
+	if pick {
+		sized = named.MakeSized(4)
+	}
+	return sized == nil
+}
+
+// crossBlockEqualityValue also keeps a value of an unexported foreign named
+// type across a block boundary, but uses it both through its method and by
+// equality with another value of its own type. An interface value compares its
+// dynamic type and value, so the emulated interface still keeps this group
+// building.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func crossBlockEqualityValue(pick bool) int {
+	badge := named.MakeBadge(1)
+	other := named.MakeBadge(2)
+	if pick {
+		badge = named.MakeBadge(2)
+	}
+	if badge == other {
+		return badge.Val() + other.Val() + 10
+	}
+	return badge.Val() + other.Val()
+}
+
 // crossBlockPointerReceiverValue keeps a value of an unexported foreign named
 // type whose only method has a pointer receiver. The interface that emulates the
 // type does not accept the value, so the declaration has to fall back to the
@@ -508,6 +868,199 @@ func crossBlockPointerReceiverValue(pick bool) (int, byte) {
 		pointed = named.MakePointed(8)
 	}
 	return len(pointed), pointed[0]
+}
+
+// The range kind of a type parameter is fixed by the core type of its type
+// set. A direct union, a named interface constraint and a union of distinct
+// named map types all reach the same map or string lowering as their concrete
+// counterpart.
+type stringCore interface {
+	~string
+}
+
+type namedString string
+
+type stringCoreUnion interface {
+	string | namedString
+}
+
+type mapCore interface {
+	~map[string]int
+}
+
+type namedCountMap map[string]int
+
+type mapCoreUnion interface {
+	map[string]int | namedCountMap
+}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func stringCoreRange[S ~string](s S) int {
+	n := 0
+	for range s {
+		n++
+	}
+	return n
+}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func nestedStringCoreRange[S stringCore](s S) int {
+	n := 0
+	for range s {
+		n++
+	}
+	return n
+}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func stringUnionCoreRange[S stringCoreUnion](s S) int {
+	n := 0
+	for range s {
+		n++
+	}
+	return n
+}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func mapCoreRange[M ~map[string]int](m M) int {
+	total := 0
+	for _, v := range m {
+		total += v
+	}
+	return total
+}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func nestedMapCoreRange[M mapCore](m M) int {
+	total := 0
+	for k := range m {
+		total += len(k)
+	}
+	return total
+}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func mapUnionCoreRange[M mapCoreUnion](m M) int {
+	total := 0
+	for range m {
+		total++
+	}
+	return total
+}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func mapGenericValueRange[M ~map[string]V, V ~string](m M) int {
+	total := 0
+	for k, v := range m {
+		total += len(k) + len(v)
+	}
+	return total
+}
+
+type coreMapBox[M ~map[string]int] struct {
+	m M
+}
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func (b coreMapBox[M]) total() int {
+	total := 0
+	for _, v := range b.m {
+		total += v
+	}
+	return total
+}
+
+// A map-core type parameter with a float key needs the same NaN guard as a
+// concrete map[float64]int.
+//
+//garble:controlflow flatten_passes=1
+func floatCoreMapRange[M ~map[float64]int](m M) int {
+	total := 0
+	for _, v := range m {
+		total += v
+	}
+	return total
+}
+
+// A NaN key cannot be looked up even while its entry still exists.
+// Keep this separate so the deletion tests still exercise the iterator.
+//
+//garble:controlflow flatten_passes=1
+func nanRange() {
+	m := map[any]int{math.NaN(): 7}
+	sum := 0
+	for _, v := range m {
+		sum += v
+	}
+	if sum != 7 {
+		panic("map range lost a NaN key")
+	}
+}
+
+// mapMutationRange ranges over maps that are cleared or whose entries are
+// deleted during the loop. Plain Go stops producing removed entries, keeps
+// producing when only the current entry is deleted, and still visits entries
+// whose value is the zero value. The generated iterator must agree with all
+// four cases rather than walking a snapshot of the keys.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func mapMutationRange() {
+	cleared := map[string]int{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+	clearCount, clearSum := 0, 0
+	for _, v := range cleared {
+		clearCount++
+		clearSum += v
+		clear(cleared)
+	}
+	if clearCount != 1 || clearSum < 1 || clearSum > 5 {
+		panic("map range kept entries after clear")
+	}
+	deleted := map[string]int{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+	deleteCount, deleteSum := 0, 0
+	for current := range deleted {
+		deleteCount++
+		deleteSum += deleted[current]
+		for other := range deleted {
+			if other != current {
+				delete(deleted, other)
+			}
+		}
+	}
+	if deleteCount != 1 || deleteSum < 1 || deleteSum > 5 {
+		panic("map range kept entries deleted before they were reached")
+	}
+	current := map[string]int{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+	currentCount, currentSum := 0, 0
+	for k, v := range current {
+		currentCount++
+		currentSum += v
+		delete(current, k)
+	}
+	if currentCount != 5 || currentSum != 15 {
+		panic("map range stopped after deleting the current entry")
+	}
+	zeros := map[string]int{"a": 0, "b": 0, "c": 0}
+	zeroCount := 0
+	for _, v := range zeros {
+		if v != 0 {
+			panic("map range changed a zero value")
+		}
+		zeroCount++
+	}
+	if zeroCount != 3 {
+		panic("map range skipped entries with zero values")
+	}
+	println("map range mutations kept")
+
+	println("core string ranges", stringCoreRange("héllo"), nestedStringCoreRange("hé"), stringUnionCoreRange("héllo"), stringUnionCoreRange(namedString("hé")))
+	mapSum := map[string]int{"a": 2, "bb": 3}
+	println("core map ranges", mapCoreRange(mapSum), mapCoreRange(namedCountMap{"abc": 4}), nestedMapCoreRange(mapSum), mapUnionCoreRange(mapSum), mapUnionCoreRange(namedCountMap{"x": 1}), mapGenericValueRange(map[string]namedString{"ab": "cde", "f": "g"}), coreMapBox[map[string]int]{m: mapSum}.total(), floatCoreMapRange(map[float64]int{math.NaN(): 7}))
+}
+
+func callStructParamMethods() (int, int) {
+	boxed := (structParamBox[int]{N: 6}).Make[struct{ X int }]()
+	recved := (structParamRecv[struct{ A int }]{N: 7}).Make()
+	return boxed.X, recved.A
 }
 
 //garble:controlflow flatten_passes=1 junk_jumps=10 block_splits=10 trash_blocks=32
@@ -531,16 +1084,14 @@ func main() {
 	if got := namedClosureResult(); got != 12 {
 		panic("deferred closure result was lost")
 	}
-	// Reference to the unexported interface triggers creation of a new interface
-	// with a list of all functions of the private interface
+	// Use endian across the switch boundary so the converter must declare
+	// an interface for its unexported type regardless of random block splits.
 	endian := binary.LittleEndian
-	println(endian.String())
-	println(endian.GoString())
-	println(endian.Uint16([]byte{0, 1}))
-
-	// Switch statement should be simplified to if statements
 	switch endian.String() {
 	case "LittleEndian":
+		println(endian.String())
+		println(endian.GoString())
+		println(endian.Uint16([]byte{0, 1}))
 		println("correct name")
 	default:
 		panic("unreachable")
@@ -558,7 +1109,16 @@ func main() {
 	println(delegateHardeningTest(0))
 	println(multiHardeningTest(0))
 	ModifyValue()
+	if got := betweenDirectives(3); got != 4 {
+		panic("between-directive function changed")
+	}
+	if got := (&betweenDirectivesMethod{}).between(3); got != 5 {
+		panic("between-directive method changed")
+	}
 	rangeFunction()
+	if early, all := rangeReturnFunction(true), rangeReturnFunction(false); early != 3 || all != 21 {
+		panic("range-over-func explicit return changed")
+	}
 	deferRangeFunction()
 
 	genericBoxCheck()
@@ -574,6 +1134,15 @@ func main() {
 	}
 	if got := crossBlockMethodSetValue(false); got != 2 {
 		panic("cross-block foreign method-set value changed")
+	}
+	if crossBlockNilComparisonValue(true) || crossBlockNilComparisonValue(false) {
+		panic("cross-block foreign nil comparison changed")
+	}
+	if got := crossBlockEqualityValue(true); got != 14 {
+		panic("cross-block foreign equality value changed")
+	}
+	if got := crossBlockEqualityValue(false); got != 3 {
+		panic("cross-block foreign equality value changed")
 	}
 	if n, first := crossBlockPointerReceiverValue(true); n != 2 || first != 8 {
 		panic("cross-block pointer-receiver value changed")
@@ -630,11 +1199,101 @@ func main() {
 	expectPanic("constant slice bound", func() { _ = constSlicePanic() })
 	println("constant bounds panicked")
 
+	nanRange()
+	mapMutationRange()
 	positionTest()
+	if got := indexArrayTypeParam(arr3{1, 2, 3}); got != 11 {
+		panic("array type parameter index changed")
+	}
+	if got := sliceArrayTypeParam(arr3{4, 5, 6}); got != 16 {
+		panic("array type parameter slice changed")
+	}
+	ptrArr := arr3{2, 3, 4}
+	if got := pointerArrayTypeParam(&ptrArr); got != 10 {
+		panic("pointer to array type parameter changed")
+	}
+	if got := localArrayTypeParam[arr3](); got != 5 {
+		panic("local array type parameter changed")
+	}
+	if got := compositeArrayTypeParam[arr2](1, 2); got != (arr2{2, 1}) {
+		panic("array type parameter composite literal changed")
+	}
+	if got := structCompositeParam[structParamNamed](3); got != (structParamNamed{A: 3, B: "pos"}) {
+		panic("struct type parameter composite changed")
+	}
+	if got := structCompositeParam[structParamNamed](-1); got.B != "neg" {
+		panic("struct type parameter positional composite changed")
+	}
+	if got := structCompositeLocal[structParamNamed](2); got != (structParamNamed{A: 4, B: "changed"}) {
+		panic("struct type parameter local composite changed")
+	}
+	if got := structCompositeLocal[structParamNamed](-1); got.B != "init" {
+		panic("struct type parameter local zero branch changed")
+	}
+	if got := structCompositePtr[struct{ A int }](5); got.A != 5 {
+		panic("struct type parameter pointer composite changed")
+	}
+	if got := structCompositePtr[struct{ A int }](0); got.A != 1 {
+		panic("struct type parameter pointer fallback changed")
+	}
+	if got := structCompositeEmbedded[struct {
+		structParamNamed
+		C int
+	}](6); got.A != 6 || got.B != "emb" || got.C != 7 {
+		panic("struct type parameter embedded composite changed")
+	}
+	if got := structCompositeMethod[structParamString](7); got.A != 7 || got.String() != "7" {
+		panic("struct type parameter method constraint changed")
+	}
+	if got := structCompositeArray[struct{ A int }](9); got[0].A != 9 || got[1].A != 10 {
+		panic("struct type parameter array composite changed")
+	}
+	if boxed, recved := callStructParamMethods(); boxed != 6 || recved != 7 {
+		panic("struct type parameter method changed")
+	}
+	println("type parameter arrays kept")
+	println("struct type parameter composites kept")
+	println("init order", fmt.Sprint(initOrder), fmt.Sprint(named.InitOrder), initValue, named.InitValue)
+	oldInts, oldStrings := oldlang.Closures()
+	var oldResult []string
+	for _, f := range oldInts {
+		oldResult = append(oldResult, fmt.Sprint(f()))
+	}
+	for _, f := range oldStrings {
+		oldResult = append(oldResult, f())
+	}
+	println("old language loop", fmt.Sprint(oldResult))
+	tagInts, tagStrings := oldTagClosures()
+	var tagResult []string
+	for _, f := range tagInts {
+		tagResult = append(tagResult, fmt.Sprint(f()))
+	}
+	for _, f := range tagStrings {
+		tagResult = append(tagResult, f())
+	}
+	println("old language file", fmt.Sprint(tagResult))
 }
 
 -- named/scores.go --
 package named
+
+// InitOrder and InitValue record the initializers of an imported package, so
+// a flattened init there runs exactly once and in plain Go's order too.
+var InitOrder []string
+
+var InitValue = 1
+
+func init() {
+	InitOrder = append(InitOrder, "named-plain")
+}
+
+//garble:controlflow
+func init() {
+	if InitValue == 1 {
+		InitValue = 42
+		InitOrder = append(InitOrder, "named-flat")
+	}
+}
 
 // Scores is an exported named slice type used from a flattened function.
 type Scores []int
@@ -690,6 +1349,14 @@ func (s sized) Size() int { return len(s) }
 
 func MakeSized(first byte) sized { return sized{first, 7} }
 
+// badge is an unexported named basic type with an exported value-receiver
+// method, so a value of it is comparable and implements the emulated interface.
+type badge int
+
+func (b badge) Val() int { return int(b) }
+
+func MakeBadge(n int) badge { return badge(n) }
+
 // pointed is an unexported named slice type whose only method has a pointer
 // receiver, so a value of it does not implement the interface that emulates the
 // type, and a cross-block declaration has to fall back to the underlying type.
@@ -710,6 +1377,7 @@ func (b Box[T]) Get() T {
 package main
 
 import (
+	"fmt"
 	"os"
 
 	"test/main/stores/other"
@@ -737,9 +1405,110 @@ func main() {
 	levels[0] = 6
 	other.Queue <- 7
 	println("store total", other.PurseTotal(purse)+other.LedgerTotal(ledger)+other.LevelsTotal(levels)+other.QueueTotal())
+	// A select send case converts its constant to the channel element type
+	// like an ordinary send, for a single blocking case, a blocking select
+	// whose other case is never ready, a named string element and a nil
+	// pointer element.
+	select {
+	case other.Full <- 1:
+		println("unexpected full send")
+	default:
+		println("full select default")
+	}
+	select {
+	case other.Queue <- 8:
+	}
+	select {
+	case other.Full <- 1:
+	case other.Labels <- "seven":
+	}
+	select {
+	case other.Ptrs <- nil:
+	}
+	println("select sends", other.QueueTotal(), other.LabelsTotal(), other.PtrsNil())
 	println("badge total", BadgeTotal(true), BadgeTotal(false))
 	s, n := collideResult(2)
 	println("collide", collideParam("a", 1), s, n, collideAnon(41), collidePackage(1), collideImportName(3))
+	println("promoted foreign", promotedForeign())
+	println("boxed constants", boxedConstants())
+	println("constant operands", constantOperands())
+	println("predeclared shadow a",
+		shadowParamNew(7, true), shadowParamNew(2, false),
+		shadowResultNew(true), shadowResultNew(false),
+		shadowRecv{5}.shadowRecvNew(true), shadowRecv{5}.shadowRecvNew(false),
+		shadowTypeParamNew[int](true), shadowTypeParamNew[int](false),
+		shadowTypeParamInt[int](true), shadowTypeParamInt[int](false),
+		shadowParamTrue(7, true), shadowParamTrue(7, false),
+		shadowParamFalse(5, false), shadowParamFalse(5, true))
+	println("predeclared shadow b",
+		shadowParamString(7, true), shadowParamString(2, false),
+		shadowMapLen(7, map[string]int{"a": 3}, true), shadowMapLen(2, nil, false),
+		shadowMapAppend(7, map[string]int{"a": 3}, true), shadowMapAppend(2, nil, false),
+		shadowMapBool(7, map[string]int{"a": 3}, true), shadowMapBool(2, nil, false),
+		shadowParamNil(7, true), shadowParamNil(2, false),
+		shadowClosureParamNew(true), shadowClosureParamNew(false),
+		shadowClosureFree(4, true), shadowClosureFree(4, false),
+		shadowResultDefer(true), shadowResultDefer(false),
+		shadowBox[int]{}.shadowBoxVal(true), shadowBox[int]{}.shadowBoxVal(false))
+}
+
+// A constant of another package's unexported named basic type keeps its
+// declared dynamic type when boxed into any. The generated file anchors the
+// constant through an exported alias of the type or an exported constant of
+// that exact type instead of converting it to the emulated interface.
+//
+//garble:controlflow flatten_passes=1
+func boxedConstants() string {
+	var r any = other.RankSeven
+	var s any = other.LabelText
+	var b any = other.FlagOn
+	f := any(other.FlaggedThree)
+	return fmt.Sprint(other.IsRank(r), other.IsLabel(s), other.IsFlag(b), other.IsFlagged(f))
+}
+
+// A constant of another package's unexported named basic type in a binary
+// operation or slice bound takes the type of the other operand or the
+// context. The package has no exported constant of tick, so the constant has
+// no anchor spelling and must stay untyped.
+//
+//garble:controlflow flatten_passes=1
+func constantOperands() string {
+	t := other.MakeTick(2)
+	bs := []byte{0, 1, 2, 3}
+	return fmt.Sprint(t+1 == 3, t < 2, t == 2, len(bs[other.RankSeven%4:]), other.TickTotal(t*2))
+}
+
+// promotedForeign selects promoted fields and methods of foreign types whose
+// embedding path crosses an unexported embedded field. Go promotes those
+// selectors, while the selector of the embedding field itself is inaccessible
+// from the converting package.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=max trash_blocks=0
+func promotedForeign() int {
+	outer := other.NewPromotedOuter(7)
+	bound := outer.Add
+	pair, label := outer.Pair("x")
+	total := bound(1) + outer.N + outer.Add(2) + pair + len(label)
+
+	value := other.NewPromotedValue(3)
+	total += value.Scale(2) + value.M
+
+	deep := other.NewPromotedDeep(4)
+	total += deep.Double() + deep.L
+
+	iface := other.NewPromotedIface(5)
+	tag := iface.Tag
+	total += tag(1) + iface.Tag(2)
+
+	generic := other.NewPromotedGeneric(6)
+	strs := other.NewPromotedGeneric("s")
+	total += generic.Get() + generic.V + len(strs.Get())
+
+	outer.N = 10
+	ptr := &outer.N
+	*ptr += 2
+	total += outer.N
+	return total
 }
 
 // badge and badges are unexported foreign types whose exported method sets
@@ -827,12 +1596,242 @@ func collideImportName(___garble_import0 int) string {
 	}
 	return "imp:none"
 }
+
+// The following functions keep their user-scope names in the generated file
+// while it is type checked before obfuscation. A parameter, named result,
+// receiver, type parameter, closure parameter or free variable spelled like a
+// predeclared identifier the converter emits must not capture that reference.
+
+// A parameter named like the predeclared new.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowParamNew(new int, flag bool) int {
+	if flag {
+		x := new + 1
+		p := &x
+		return *p + 1
+	}
+	return new
+}
+
+// A named result named like the predeclared new.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowResultNew(flag bool) (new int) {
+	if flag {
+		x := 5
+		p := &x
+		new = *p + 1
+		return
+	}
+	return 2
+}
+
+type shadowRecv struct{ V int }
+
+// A receiver named like the predeclared new.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func (new shadowRecv) shadowRecvNew(flag bool) int {
+	if flag {
+		x := new.V + 1
+		p := &x
+		return *p
+	}
+	return new.V
+}
+
+// A type parameter named like the predeclared new.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowTypeParamNew[new any](flag bool) int {
+	if flag {
+		x := 5
+		p := &x
+		return *p
+	}
+	return 2
+}
+
+// A type parameter named like the predeclared int.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowTypeParamInt[int any](flag bool) bool {
+	if flag {
+		return 1 == 1
+	}
+	return 2 == 3
+}
+
+// A parameter named like the predeclared true.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowParamTrue(true int, flag bool) int {
+	b := 1 == 1
+	if b && flag {
+		return true
+	}
+	return 0
+}
+
+// A parameter named like the predeclared false.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowParamFalse(false int, flag bool) int {
+	b := 1 == 2
+	if b {
+		return false + 1
+	}
+	if flag {
+		return false
+	}
+	return 0
+}
+
+type shadowStr = string
+
+func shadowBytes() []byte { return []byte("hi") }
+
+// A parameter named like the predeclared string.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowParamString(string int, flag bool) int {
+	if flag {
+		s := shadowStr(shadowBytes())
+		return len(s) + string
+	}
+	return string
+}
+
+// A parameter named like the predeclared len in a map range.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowMapLen(len int, m map[string]int, flag bool) int {
+	if flag {
+		total := len
+		for _, v := range m {
+			total += v
+		}
+		return total
+	}
+	return len
+}
+
+// A parameter named like the predeclared append in a map range.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowMapAppend(append int, m map[string]int, flag bool) int {
+	if flag {
+		total := append
+		for _, v := range m {
+			total += v
+		}
+		return total
+	}
+	return append
+}
+
+// A parameter named like the predeclared bool in a map range.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowMapBool(bool int, m map[string]int, flag bool) int {
+	if flag {
+		total := bool
+		for _, v := range m {
+			total += v
+		}
+		return total
+	}
+	return bool
+}
+
+// A parameter named like the predeclared nil.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowParamNil(nil int, flag bool) int {
+	var p *int
+	if flag {
+		x := nil + 1
+		p = &x
+		return *p
+	}
+	if p == p {
+		return nil
+	}
+	return nil
+}
+
+// A closure parameter named like the predeclared new.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowClosureParamNew(flag bool) int {
+	if flag {
+		fn := func(new int) int {
+			x := new + 1
+			p := &x
+			return *p
+		}
+		return fn(5)
+	}
+	return 0
+}
+
+// A captured free variable named like the predeclared new.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowClosureFree(new int, flag bool) int {
+	g := func() int {
+		x := new + 1
+		p := &x
+		return *p
+	}
+	if flag {
+		return g() + 1
+	}
+	return g()
+}
+
+// A named result named like the predeclared new with a deferred update.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func shadowResultDefer(flag bool) (new int) {
+	defer func() { new += 1 }()
+	if flag {
+		x := 5
+		p := &x
+		new = *p + 1
+		return
+	}
+	new = 2
+	return
+}
+
+type shadowBox[new any] struct{ V new }
+
+// A generic receiver type parameter named like the predeclared new.
+//
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func (b shadowBox[new]) shadowBoxVal(flag bool) int {
+	if flag {
+		x := 5
+		p := &x
+		return *p
+	}
+	return 2
+}
 -- stores/other/other.go --
 package other
 
 // rank is an unexported named basic type, so a converted file of another
 // package cannot write it.
 type rank int
+
+// Blob is an exported alias identical to rank, so a constant of rank can be
+// converted through this name in another package.
+type Blob = rank
+
+// RankSeven is an exported constant whose type is the unexported rank.
+const RankSeven rank = 7
 
 // Purse carries the type in an exported field.
 type Purse struct{ L rank }
@@ -857,6 +1856,58 @@ var Queue = make(chan rank, 1)
 
 func QueueTotal() int { return int(<-Queue) }
 
+// Full already holds one value, so a select send case on it is never ready.
+var Full = make(chan rank, 1)
+
+func init() { Full <- 0 }
+
+// label is an unexported named string type carried by a channel.
+type label string
+
+// LabelText is an exported constant whose type is the unexported label.
+const LabelText label = "lbl"
+
+var Labels = make(chan label, 1)
+
+func LabelsTotal() string { return string(<-Labels) }
+
+// flag is an unexported named boolean type.
+type flag bool
+
+// FlagOn is an exported constant whose type is the unexported flag.
+const FlagOn flag = true
+
+// flagged is an unexported named integer type with an exported method.
+type flagged int
+
+// FlaggedThree is an exported constant whose type is the unexported flagged.
+const FlaggedThree flagged = 3
+
+func (flagged) Tag() string { return "tagged" }
+
+func IsRank(v any) bool    { _, ok := v.(rank); return ok }
+func IsLabel(v any) bool   { _, ok := v.(label); return ok }
+func IsFlag(v any) bool    { _, ok := v.(flag); return ok }
+func IsFlagged(v any) bool { _, ok := v.(flagged); return ok }
+
+// tick is an unexported named integer type with no exported constant, so the
+// generated file cannot anchor a constant of it and binary operations must
+// leave their constants untyped for the other operand to type.
+type tick int
+
+func MakeTick(n int) tick { return tick(n) }
+func TickTotal(t tick) int { return int(t) }
+
+// hiddenPtr is an unexported pointer element type carried by a channel.
+type hiddenPtr struct{ n int }
+
+var Ptrs = make(chan *hiddenPtr, 1)
+
+func PtrsNil() bool {
+	p := <-Ptrs
+	return p == nil
+}
+
 // badge is an unexported named struct with an exported generic method.
 type badge struct{ n int }
 
@@ -874,6 +1925,123 @@ func MakeBadges() badges { return badges{7} }
 func (s badges) Value() int { return s[0] }
 
 func (s badges) Echo[T any](v T) T { return v }
+
+// hiddenInner and its siblings are unexported embedded fields of exported
+// types. A flattened caller in another package can select their promoted
+// fields and methods, but cannot select the embedding field itself.
+type hiddenInner struct{ N int }
+
+func (h *hiddenInner) Add(x int) int { return h.N + x }
+
+func (h *hiddenInner) Pair[T any](x T) (int, T) { return h.N, x }
+
+type PromotedOuter struct{ *hiddenInner }
+
+func NewPromotedOuter(v int) *PromotedOuter {
+	return &PromotedOuter{hiddenInner: &hiddenInner{N: v}}
+}
+
+type hiddenValue struct{ M int }
+
+func (h hiddenValue) Scale(x int) int { return h.M * x }
+
+type PromotedValue struct{ hiddenValue }
+
+func NewPromotedValue(v int) PromotedValue { return PromotedValue{hiddenValue{M: v}} }
+
+type hiddenLeaf struct{ L int }
+
+func (h hiddenLeaf) Double() int { return h.L * 2 }
+
+type PromotedMid struct{ hiddenLeaf }
+
+type PromotedDeep struct{ PromotedMid }
+
+func NewPromotedDeep(v int) PromotedDeep {
+	return PromotedDeep{PromotedMid: PromotedMid{hiddenLeaf: hiddenLeaf{L: v}}}
+}
+
+type hiddenIface interface{ Tag(x int) int }
+
+type hiddenTag struct{ n int }
+
+func (h *hiddenTag) Tag(x int) int { return h.n + x }
+
+type PromotedIface struct{ hiddenIface }
+
+func NewPromotedIface(v int) *PromotedIface {
+	return &PromotedIface{hiddenIface: &hiddenTag{n: v}}
+}
+
+type hiddenGeneric[T any] struct{ V T }
+
+func (h hiddenGeneric[T]) Get() T { return h.V }
+
+type PromotedGeneric[T any] struct{ *hiddenGeneric[T] }
+
+func NewPromotedGeneric[T any](v T) *PromotedGeneric[T] {
+	return &PromotedGeneric[T]{hiddenGeneric: &hiddenGeneric[T]{V: v}}
+}
+-- predeclared/other/other.go --
+package other
+
+type M map[string]int
+
+func NewMap() M { return M{"a": 3} }
+-- predeclared/more.go --
+package main
+
+var (
+	len     = 7
+	append  = 8
+	make    = 9
+	copy    = 13
+	panic   = 14
+	complex = 15
+	float64 = 16
+	uint8   = 17
+)
+-- predeclared/main.go --
+package main
+
+import (
+	"fmt"
+
+	"test/main/predeclared/other"
+)
+
+var (
+	int    = 3
+	string = 4
+	bool   = 5
+	new    = 6
+	nil    = 10
+	true   = 11
+	false  = 12
+)
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func main() {
+	m := other.NewMap()
+	total := int
+	for _, v := range m {
+		total += v
+	}
+	s := string + len + append + make + nil + true + false + copy + panic + complex
+	x := total + new + s
+	fl := 1.5
+	z := "hi"[0]
+	if x > 0 {
+		y := x + 1
+		p := &y
+		x = *p
+		fl = 2.5
+		z = "yo"[1]
+	}
+	eq := 1 == 1
+	ne := 1 == 2
+	fmt.Println(x, bool, float64, eq, ne, fl, z)
+}
 -- main.stderr --
 LittleEndian
 binary.LittleEndian
@@ -901,7 +2069,15 @@ cross
 4599676419421066581 4593560413433027186 1039980254 4611686018427387904
 0 44 2147483647 -2147483648 -2147483648 -2147483648 -1
 constant bounds panicked
+map range mutations kept
+core string ranges 5 2 5 2
+core map ranges 5 4 3 2 1 7 5 7
 flattened positions kept
+type parameter arrays kept
+struct type parameter composites kept
+init order [plain-1 flat-2 plain-2] [named-plain named-flat] 42 42
+old language loop [3 3 3 c c c]
+old language file [3 3 3 c c c]
 -- unwritable/main.go --
 package main
 
@@ -949,8 +2125,130 @@ func main() {
 	if len(os.Args) > 1 {
 		r = other.MakeRank(5)
 	}
-	println(int(r * 2))
+	println(int(r*2), collisionMarker, secondCollisionMarker, collideDelta(1), collideDelta(-1))
+	println("alias signature", aliasParam(other.MakeBlob(1)), aliasVariadic(other.MakeBlob(2), other.MakeBlob(3)), aliasNested(other.MakeBlob(4)))
+	println("alias cross", aliasLocal(true), aliasLocal(false), aliasPointer(true), aliasPointer(false))
+	total, text := genericInstantiations()
+	println("generic instantiations", total, text)
 }
+
+// An exported alias of another package's unexported named type is a name the
+// converted file can write, so the flattened signatures and bodies keep its
+// length and method set instead of spelling the emulated interface.
+//
+//garble:controlflow flatten_passes=1
+func aliasParam(b other.Blob) int {
+	_ = b.Size()
+	return len(b)
+}
+
+//garble:controlflow flatten_passes=1
+func aliasVariadic(bs ...other.Blob) int {
+	total := 0
+	for _, b := range bs {
+		total += len(b) + b.Size()
+	}
+	return total
+}
+
+//garble:controlflow flatten_passes=1
+func aliasNested(blob other.Blob) int {
+	slice := []other.Blob{blob}
+	table := map[string]other.Blob{"k": blob}
+	holder := other.Holder{Data: blob}
+	fn := func(b other.Blob) other.Blob { return b }
+	total := len(slice) + len(slice[0]) + len(table["k"]) + len(holder.Data) + len(fn(blob))
+	return total + aliasResult(true).Size()
+}
+
+//garble:controlflow flatten_passes=1
+func aliasResult(cond bool) other.Blob {
+	if cond {
+		return other.MakeBlob(5)
+	}
+	return nil
+}
+
+// A cross-block local variable declared through an exported alias of another
+// package's unexported named type keeps that alias in its declaration. SSA
+// values carry only the unaliased right-hand side, which the converted file
+// cannot write.
+//
+//garble:controlflow flatten_passes=1
+func aliasLocal(cond bool) int {
+	var b other.Blob = other.MakeBlob(3)
+	if cond {
+		b = other.MakeBlob(5)
+	}
+	return len(b) + b.Size()
+}
+
+// The same holds when the exported alias names a pointer to an unexported
+// struct type of another package: the selector still resolves through the
+// alias while the field access dereferences the pointer.
+//
+//garble:controlflow flatten_passes=1
+func aliasPointer(cond bool) int {
+	var p other.Ptr = other.MakeNode(3)
+	if cond {
+		p = other.MakeNode(5)
+	}
+	p.Inc()
+	return p.X
+}
+
+type methodBox struct{}
+
+func (methodBox) Map[U any](x U) U { return x }
+func (methodBox) Make[U any]() U   { var zero U; return zero }
+
+type genericMethodBox[T any] struct{ V T }
+
+func (b *genericMethodBox[T]) Echo[U any](x U) T { return b.V }
+
+type plainMethod struct{}
+
+func (plainMethod) Value(x int) int { return x + 1 }
+
+// A generic method instantiated inside a flattened function must spell its
+// method type arguments on the selected method: a bound method value with an
+// explicit argument, one inferred from the target function type, one on a
+// generic receiver, a direct call whose argument cannot be inferred from its
+// parameters, and a method expression value.
+//
+//garble:controlflow flatten_passes=1
+func genericInstantiations() (int, string) {
+	var explicit func(int) int = methodBox{}.Map[int]
+	var inferred func(int) int = methodBox{}.Map
+	box := &genericMethodBox[string]{V: "v"}
+	var receiver func(int) string = box.Echo
+	direct := methodBox{}.Make[string]()
+	var methodExpr func(methodBox, int) int = methodBox.Map
+	var control func(int) int = plainMethod{}.Value
+	total := explicit(2) + inferred(3) + methodExpr(methodBox{}, 5) + control(4)
+	return total, receiver(4) + direct + "done"
+}
+-- writable/GARBLE_controlflow.go --
+package main
+
+// A user source file named like the file the control-flow converter generates
+// must coexist with the generated declarations in the temporary package
+// directory instead of failing with "file exists".
+var collisionMarker = "kept"
+
+//garble:controlflow flatten_passes=1 junk_jumps=0 block_splits=0 trash_blocks=0
+func collideDelta(n int) int {
+	if n > 0 {
+		return n + 1
+	}
+	return n - 1
+}
+-- writable/GARBLE_controlflow_1.go --
+package main
+
+// The converter's next candidate name is already in use too, so it has to keep
+// looking for a free basename.
+var secondCollisionMarker = "also kept"
 -- writable/other/other.go --
 package other
 
@@ -958,6 +2256,30 @@ package other
 type Rank int
 
 func MakeRank(n int) Rank { return Rank(n) }
+
+type blob []byte
+
+func (b blob) Size() int { return len(b) }
+
+func MakeBlob(n int) blob { return blob{byte(n), 2, 3, 4} }
+
+// Blob is an exported alias of the unexported named type blob.
+type Blob = blob
+
+type Holder struct {
+	Data Blob
+}
+
+type node struct {
+	X int
+}
+
+func (n *node) Inc() { n.X++ }
+
+func MakeNode(n int) *node { return &node{X: n} }
+
+// Ptr is an exported alias of a pointer to an unexported named struct type.
+type Ptr = *node
 -- mixed/main.go --
 package main
 
@@ -1103,7 +2425,6 @@ type purse struct {
 
 func Make() purse       { return purse{} }
 func Total(p purse) int { return int(p.L) + p.N }
-
 -- foreigncall/main.go --
 package main
 
@@ -1136,3 +2457,167 @@ func Make(n int) hidden { return hidden{n: n} }
 func (h hidden) Value() int { return h.n }
 
 func (h hidden) Echo[T any](v T) T { return v }
+-- foreignvalue/main.go --
+package main
+
+import "test/main/foreignvalue/other"
+
+// Holding the generic method in a bound method value captures the receiver.
+//
+//garble:controlflow flatten_passes=1
+func use(flag bool) int {
+	h := other.Make(10)
+	f := h.Echo[int]
+	total := 0
+	if flag {
+		total += f(7)
+	} else {
+		total += h.Value()
+	}
+	return total
+}
+
+func main() { println(use(true), use(false)) }
+-- foreignvalue/other/other.go --
+package other
+
+type hidden struct{ n int }
+
+func Make(n int) hidden { return hidden{n: n} }
+
+func (h hidden) Value() int { return h.n }
+
+func (h hidden) Echo[T any](v T) T { return v }
+-- typedarg/main.go --
+package main
+
+import "test/main/typedarg/other"
+
+// b crosses a block boundary and is used both through its method set, Size,
+// and as an argument to a function whose parameter is the unexported named
+// type. The emulated interface keeps Size but cannot be passed to Sum, and the
+// underlying type keeps Sum but has no method set.
+//
+//garble:controlflow flatten_passes=1
+func work(cond bool) int {
+	b := other.MakeBlob(1)
+	if cond {
+		b = other.MakeBlob(2)
+	}
+	return b.Size() + other.Sum(b)
+}
+
+func main() { println(work(true), work(false)) }
+-- typedarg/other/other.go --
+package other
+
+type blob []byte
+
+func (b blob) Size() int { return len(b) }
+
+func MakeBlob(n int) blob { return blob{byte(n), 2, 3, 4} }
+
+func Sum(b blob) int {
+	s := 0
+	for _, v := range b {
+		s += int(v)
+	}
+	return s
+}
+-- nilcmp/main.go --
+package main
+
+import "test/main/nilcmp/other"
+
+// b crosses a block boundary and is used both through its method set, Size,
+// and by comparison with nil. The emulated interface keeps Size but compares
+// the interface value with nil, which is not nil for a typed nil slice, and
+// the underlying type has no method set.
+//
+//garble:controlflow flatten_passes=1
+func work(cond bool) (int, bool, bool) {
+	b := other.MakeBlob(cond)
+	if !cond {
+		b = other.MakeBlob(false)
+	}
+	return b.Size(), b == nil, b != nil
+}
+
+func main() { println(work(true)); println(work(false)) }
+-- nilcmp/other/other.go --
+package other
+
+type blob []byte
+
+func (b blob) Size() int { return len(b) }
+
+func MakeBlob(empty bool) blob {
+	if empty {
+		return nil
+	}
+	return blob{1, 2, 3}
+}
+
+-- oldlang/go.mod --
+module example.com/oldlang
+
+go 1.21
+-- oldlang/oldlang.go --
+package oldlang
+
+// Closures returns closures created in a classic for loop and in a range loop,
+// which capture the shared loop variable under the module's go 1.21 language
+// version.
+//
+//garble:controlflow
+func Closures() ([]func() int, []func() string) {
+	var ints []func() int
+	for i := 0; i < 3; i++ {
+		ints = append(ints, func() int { return i })
+	}
+	var strings []func() string
+	for _, s := range []string{"a", "b", "c"} {
+		strings = append(strings, func() string { return s })
+	}
+	return ints, strings
+}
+-- oldtag.go --
+//go:build go1.21
+
+package main
+
+// oldTagClosures returns closures created in loops in a file which pins the
+// go 1.21 language version with a build tag, so they capture the shared loop
+// variable even though the module declares a newer version.
+//
+//garble:controlflow
+func oldTagClosures() ([]func() int, []func() string) {
+	var ints []func() int
+	for i := 0; i < 3; i++ {
+		ints = append(ints, func() int { return i })
+	}
+	var strings []func() string
+	for _, s := range []string{"a", "b", "c"} {
+		strings = append(strings, func() string { return s })
+	}
+	return ints, strings
+}
+-- langflag/main.go --
+package main
+
+import "fmt"
+
+//garble:controlflow
+func work() {
+	var fs []func() int
+	for i := 0; i < 3; i++ {
+		fs = append(fs, func() int { return i })
+	}
+	out := []int{}
+	for _, f := range fs {
+		out = append(out, f())
+	}
+	fmt.Println(out)
+}
+
+func main() { work() }

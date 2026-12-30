@@ -58,6 +58,9 @@ type EmbeddedValue struct {
 type GlobalInit struct {
 	Global  *ast.Ident
 	Factory string
+	// IfStatic marks an -X replacement. Only the compiler knows whether
+	// the original initializer folds to data or runs at startup.
+	IfStatic bool
 }
 
 // Obfuscate replaces literals with obfuscated anonymous functions.
@@ -67,19 +70,24 @@ func Obfuscate(rand *mathrand.Rand, file *ast.File, info *types.Info, linkString
 
 // ObfuscateWithOptions replaces literals using the selected transformations.
 func ObfuscateWithOptions(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc, options Options) *ast.File {
-	file, _ = ObfuscateWithGlobalInitsAndOptions(rand, file, info, linkStrings, embeds, staticInits, nameFunc, options)
+	file, roots, _ := ObfuscateWithGlobalInitsAndOptions(rand, file, info, linkStrings, embeds, staticInits, nameFunc, options)
+	InsertRoots(file, roots)
 	return file
 }
 
 // staticInits holds variables whose initializer must stay a compile-time
 // constant, such as the compiler's read-only coverage metadata variable.
-func ObfuscateWithGlobalInits(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc, summaries ...map[string]bool) (*ast.File, []GlobalInit) {
+func ObfuscateWithGlobalInits(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc, summaries ...map[string]bool) (*ast.File, []ast.Decl, []GlobalInit) {
 	return ObfuscateWithGlobalInitsAndOptions(rand, file, info, linkStrings, embeds, staticInits, nameFunc, Options{}, summaries...)
 }
 
 // ObfuscateWithGlobalInitsAndOptions replaces literals using the selected
 // transformations and certifies side-effect-free factories for global values.
-func ObfuscateWithGlobalInitsAndOptions(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc, options Options, summaries ...map[string]bool) (*ast.File, []GlobalInit) {
+// Generated decoder roots are returned for insertion before package variables.
+func ObfuscateWithGlobalInitsAndOptions(rand *mathrand.Rand, file *ast.File, info *types.Info, linkStrings map[*types.Var]string, embeds map[ast.Expr]EmbeddedValue, staticInits map[*types.Var]bool, nameFunc NameProviderFunc, options Options, summaries ...map[string]bool) (*ast.File, []ast.Decl, []GlobalInit) {
+	// Generated decoders are appended to this file, where an import binding
+	// named like a predeclared identifier they reference would capture it.
+	renameShadowedImports(file, info, rand, nameFunc)
 	var constructors map[string]bool
 	if len(summaries) != 0 {
 		constructors = summaries[0]
@@ -90,6 +98,7 @@ func ObfuscateWithGlobalInitsAndOptions(rand *mathrand.Rand, file *ast.File, inf
 	or.sharedStrings = options.SharedStrings
 	or.sharedShortStrings = options.SharedShortStrings
 	or.typeParams = newTypeParamSpellings(file, info)
+	nosplitPositions := noSplitDirectivePositions(file)
 	var globalInits []GlobalInit
 	// Package initializers, including their function literals, keep a shared
 	// dispatcher. Each original function declaration gets a separate tree so
@@ -102,13 +111,8 @@ func ObfuscateWithGlobalInitsAndOptions(rand *mathrand.Rand, file *ast.File, inf
 			// Obfuscating literals can push the stack frame over the //go:nosplit limit,
 			// which is just 800 bytes. These funcs are mostly in the runtime,
 			// so obfuscating strings in these is less important in any case.
-			if node.Doc != nil {
-				for _, comment := range node.Doc.List {
-					dir, ok := ast.ParseDirective(token.NoPos, comment.Text)
-					if ok && dir.Tool == "go" && dir.Name == "nosplit" {
-						return false
-					}
-				}
+			if hasNoSplitDirective(node, nosplitPositions) {
+				return false
 			}
 			// Cache decoder recipes only within an original function, including
 			// its nested closures, never across package initializer scopes.
@@ -140,21 +144,24 @@ func ObfuscateWithGlobalInitsAndOptions(rand *mathrand.Rand, file *ast.File, inf
 					for range node.Names {
 						node.Values = append(node.Values, &ast.BasicLit{Kind: token.STRING, Value: `""`})
 					}
-				} else if hadValues && (len(node.Values) != len(node.Names) ||
-					(info.Types[node.Values[i]].Value == nil && !isEmbeddedPlaceholder(node.Values[i], embeds))) {
-					// Like cmd/link, leave non-constant initializers alone. An
-					// embedded variable has no initializer in the source, so -X
-					// still applies to it; see isEmbeddedPlaceholder.
+				} else if hadValues && len(node.Values) != len(node.Names) {
+					continue // a multi-result call runs at initialization
+				}
+				replacement := func() ast.Expr {
+					if len(value) < MinSize {
+						return &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(value)}
+					}
+					return obfuscateString(or, value)
+				}
+				if hadValues && info.Types[node.Values[i]].Value == nil && !isEmbeddedPlaceholder(node.Values[i], embeds) {
+					// Keep the call and its side effects. If the compiler folds it
+					// into static data, the linker would overwrite that data with
+					// -X. Give the compiler a decoder to use in that case only.
+					factory := or.globalLiteralFactory(ast.NewIdent("string"), replacement)
+					globalInits = append(globalInits, GlobalInit{Global: name, Factory: factory, IfStatic: true})
 					continue
 				}
-				// Like source literals, values above MaxSize still get
-				// obfuscated; pickObfuscator falls back to the blob decoder
-				// for them. Only values below MinSize stay in plaintext.
-				expr := ast.Expr(&ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(value)})
-				if len(value) >= MinSize {
-					expr = obfuscateString(or, value)
-				}
-				node.Values[i] = withPos(expr, name.Pos()).(ast.Expr)
+				node.Values[i] = withPos(replacement(), name.Pos()).(ast.Expr)
 			}
 			if len(node.Names) == 1 && len(node.Values) == 1 && node.Names[0].Name != "_" {
 				obj := info.Defs[node.Names[0]].(*types.Var)
@@ -281,20 +288,7 @@ func ObfuscateWithGlobalInitsAndOptions(rand *mathrand.Rand, file *ast.File, inf
 				// as array lengths or keyed indexes, from compiling.
 				return false
 			}
-			byteStringArg := false
-			if typeAndValue.Type == types.Typ[types.UntypedString] {
-				if call, ok := cursor.Parent().(*ast.CallExpr); ok && len(call.Args) == 2 && call.Args[1] == node {
-					if ident, ok := call.Fun.(*ast.Ident); ok {
-						if builtin, ok := info.Uses[ident].(*types.Builtin); ok &&
-							(builtin.Name() == "copy" || builtin.Name() == "append" && call.Ellipsis.IsValid()) {
-							if slice, ok := info.TypeOf(call.Args[0]).Underlying().(*types.Slice); ok && slice.Elem() == types.Universe.Lookup("byte").Type() {
-								byteStringArg = true
-							}
-						}
-					}
-				}
-			}
-			if isPlainString(typeAndValue.Type) || byteStringArg {
+			if isPlainString(typeAndValue.Type) {
 				value := constant.StringVal(typeAndValue.Value)
 				if len(value) >= MinSize {
 					cursor.Replace(withPos(obfuscateString(or, value), node.Pos()))
@@ -365,32 +359,44 @@ func ObfuscateWithGlobalInitsAndOptions(rand *mathrand.Rand, file *ast.File, inf
 
 	newFile := astutil.Apply(file, pre, post).(*ast.File)
 	newFile.Decls = append(newFile.Decls, or.liftedFuncs...)
-	// A proxy root declares package-level state, and a package-level
-	// initializer that decodes a literal depends on it. Initialization runs
-	// the earliest declared variable whose dependencies are ready, so a root
-	// declared after the user variables defers the initializer that needs it
-	// behind the later variables which read the side effect it writes. All
-	// roots are therefore declared ahead of the first variable of this file.
+	// The generated proxy roots are returned rather than declared here, so a
+	// caller obfuscating a whole package can place them with InsertRoots.
 	roots := &ast.File{}
 	for _, dispatcher := range dispatchers {
 		dispatcher.AddToFile(roots)
 	}
-	if len(roots.Decls) > 0 {
-		pos := declGapPos(newFile)
-		for _, decl := range roots.Decls {
-			pinGenerated(decl, pos)
-		}
-		first := 0
-		for first < len(newFile.Decls) {
-			if decl, ok := newFile.Decls[first].(*ast.GenDecl); ok && decl.Tok == token.IMPORT {
-				first++
-				continue
-			}
-			break
-		}
-		newFile.Decls = slices.Insert(newFile.Decls, first, roots.Decls...)
+	return newFile, roots.Decls, globalInits
+}
+
+// InsertRoots declares generated decoder roots ahead of the first declaration
+// of file. A proxy root declares package-level state, and a package-level
+// initializer that decodes a literal depends on it. Initialization runs the
+// earliest declared variable whose dependencies are ready, so a root declared
+// after the user variables defers the initializer that needs it behind the
+// later variables which read the side effect it writes.
+//
+// Go's dependency analysis follows references inside function bodies, so an
+// initializer in an earlier file that calls a function defined in a later file
+// depends on the root generated for that later file. A caller which obfuscates
+// a package therefore passes every file's roots to the file which is presented
+// first to the compiler; a package with one file uses Obfuscate.
+func InsertRoots(file *ast.File, roots []ast.Decl) {
+	if len(roots) == 0 {
+		return
 	}
-	return newFile, globalInits
+	pos := declGapPos(file)
+	for _, decl := range roots {
+		pinGenerated(decl, pos)
+	}
+	first := 0
+	for first < len(file.Decls) {
+		if decl, ok := file.Decls[first].(*ast.GenDecl); ok && decl.Tok == token.IMPORT {
+			first++
+			continue
+		}
+		break
+	}
+	file.Decls = slices.Insert(file.Decls, first, roots...)
 }
 
 // declGapPos reports a position between the last import and the first
@@ -420,13 +426,57 @@ func skipLiteralInit(spec *ast.ValueSpec, info *types.Info, staticInits map[*typ
 }
 
 // isPlainString reports whether t is the predeclared string type, directly or
-// through an alias. `type S = string` records a *types.Alias whose Unalias
-// result is the basic string type, so comparing only with
-// types.Typ[types.String] left every literal that names the alias in plaintext,
-// while a defined string type records a *types.Named and keeps the
-// conversion-wrapping rewrite.
+// through an alias, or an untyped string constant. `type S = string` records a
+// *types.Alias whose Unalias result is the basic string type, so comparing only
+// with types.Typ[types.String] left every literal that names the alias in
+// plaintext, while a defined string type records a *types.Named and keeps the
+// conversion-wrapping rewrite. go/types also keeps untyped string for literal
+// operands that no typed context converts, such as a string range expression or
+// the operand of a string slice or index expression with a runtime bound.
 func isPlainString(t types.Type) bool {
-	return types.Unalias(t) == types.Typ[types.String]
+	t = types.Unalias(t)
+	return t == types.Typ[types.String] || t == types.Typ[types.UntypedString]
+}
+
+// noSplitDirectivePositions returns the positions of every //go:nosplit
+// directive in file. go/ast leaves a pragma written between the func keyword
+// and the declared name or receiver out of FuncDecl.Doc, while cmd/compile
+// still attaches and honors it.
+func noSplitDirectivePositions(file *ast.File) []token.Pos {
+	var positions []token.Pos
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			dir, ok := ast.ParseDirective(token.NoPos, comment.Text)
+			if ok && dir.Tool == "go" && dir.Name == "nosplit" {
+				positions = append(positions, comment.Pos())
+			}
+		}
+	}
+	return positions
+}
+
+func hasNoSplitDirective(fn *ast.FuncDecl, positions []token.Pos) bool {
+	if fn.Doc != nil {
+		for _, comment := range fn.Doc.List {
+			dir, ok := ast.ParseDirective(token.NoPos, comment.Text)
+			if ok && dir.Tool == "go" && dir.Name == "nosplit" {
+				return true
+			}
+		}
+	}
+	if fn.Name == nil {
+		return false
+	}
+	end := fn.Name.Pos()
+	if fn.Recv != nil && fn.Recv.Opening.IsValid() {
+		end = fn.Recv.Opening
+	}
+	for _, pos := range positions {
+		if pos > fn.Pos() && pos < end {
+			return true
+		}
+	}
+	return false
 }
 
 // typeParamSpellings maps a type parameter to the spelling its declaration has
@@ -776,6 +826,9 @@ func conversionSlice(t types.Type) *types.Slice {
 
 // coreSliceType returns the slice type that every type in tp's type set has as
 // its underlying type, or nil when the set has none or more than one.
+//
+// Follow embedded interfaces to their type terms. An interface with
+// only methods does not narrow the underlying type.
 func coreSliceType(tp *types.TypeParam) *types.Slice {
 	iface, ok := tp.Constraint().Underlying().(*types.Interface)
 	if !ok {
@@ -790,19 +843,38 @@ func coreSliceType(tp *types.TypeParam) *types.Slice {
 		core = slice
 		return true
 	}
-	for i := 0; i < iface.NumEmbeddeds(); i++ {
-		switch embedded := iface.EmbeddedType(i).(type) {
-		case *types.Union:
-			for j := 0; j < embedded.Len(); j++ {
-				if !consider(embedded.Term(j).Type()) {
-					return nil
+	// Shared constraints can have exponentially many paths from the root.
+	seen := make(map[*types.Interface]bool)
+	var walk func(*types.Interface) bool
+	walk = func(iface *types.Interface) bool {
+		if seen[iface] {
+			return true
+		}
+		seen[iface] = true
+		for i := 0; i < iface.NumEmbeddeds(); i++ {
+			switch embedded := iface.EmbeddedType(i).(type) {
+			case *types.Union:
+				for j := 0; j < embedded.Len(); j++ {
+					if !consider(embedded.Term(j).Type()) {
+						return false
+					}
+				}
+			default:
+				if embeddedIface, ok := embedded.Underlying().(*types.Interface); ok {
+					if !walk(embeddedIface) {
+						return false
+					}
+					continue
+				}
+				if !consider(embedded) {
+					return false
 				}
 			}
-		default:
-			if !consider(embedded) {
-				return nil
-			}
 		}
+		return true
+	}
+	if !walk(iface) {
+		return nil
 	}
 	return core
 }

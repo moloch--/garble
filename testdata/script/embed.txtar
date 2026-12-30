@@ -3,10 +3,13 @@ exec ./main$exe
 cmp stdout main.stdout
 
 cd obfuscate
-exec garble -literals build -o app$exe
+# The compiler reads the overlay's backing file, so the embed package patch
+# has to match the file name the listing gives for it.
+exec go run ./genov
+exec garble -literals build -overlay=overlay.json -o app$exe
 exec ./app$exe
 cmp stdout want.stdout
-! binsubstr app$exe 'GARBLE_EMBED_STRING_SECRET_194' 'GARBLE_EMBED_BYTES_SECRET_194' 'GARBLE_FS_SECRET_194' 'GARBLE_RAW_PATTERN_SECRET_194'
+! binsubstr app$exe 'GARBLE_EMBED_STRING_SECRET_194' 'GARBLE_EMBED_BYTES_SECRET_194' 'GARBLE_FS_SECRET_194' 'GARBLE_RAW_PATTERN_SECRET_194' 'GARBLE_DETACHED_SECRET_194' 'GARBLE_AFTERVAR_SECRET_194'
 ! binsubstr app$exe 'GARBLE_IGNORED_SEPARATOR_SECRET_194'
 
 [short] stop
@@ -14,7 +17,7 @@ cmp stdout want.stdout
 go build -o app$exe
 exec ./app$exe
 cmp stdout want.stdout
-binsubstr app$exe 'GARBLE_EMBED_STRING_SECRET_194' 'GARBLE_EMBED_BYTES_SECRET_194' 'GARBLE_FS_SECRET_194' 'GARBLE_RAW_PATTERN_SECRET_194'
+binsubstr app$exe 'GARBLE_EMBED_STRING_SECRET_194' 'GARBLE_EMBED_BYTES_SECRET_194' 'GARBLE_FS_SECRET_194' 'GARBLE_RAW_PATTERN_SECRET_194' 'GARBLE_DETACHED_SECRET_194' 'GARBLE_AFTERVAR_SECRET_194'
 ! binsubstr app$exe 'GARBLE_IGNORED_SEPARATOR_SECRET_194'
 cd ..
 go build
@@ -131,6 +134,28 @@ var elemText []byteElem
 //go:embed bytes.txt
 var elemNamed elemSlice
 
+// Repeated patterns and directive lines resolve to the same single file.
+// cmd/compile deduplicates the resolved files before checking the count for a
+// string or []byte variable, so both spellings embed one file rather than two.
+//go:embed string.txt string.txt
+var dupPattern string
+
+//go:embed bytes.txt b*.txt
+var dupGlob []byte
+
+//go:embed "string.txt" string.txt
+var dupQuoted string
+
+//go:embed bytes.txt
+//go:embed bytes.txt
+var dupLines []byte
+
+//go:embed bytes.txt bytes.txt
+var dupElem elemSlice
+
+//go:embed static/a.txt static/a.txt
+var dupAssets embed.FS
+
 var initialized = text + "!\n"
 
 //go:embed static
@@ -140,6 +165,47 @@ type aliasFS = embed.FS
 
 //go:embed static
 var aliased aliasFS
+
+// A //go:embed directive may be separated from its declaration by blank
+// lines and //-line comments. The compiler still attaches it to the next
+// variable.
+//go:embed string.txt
+
+var detachedBlank string
+
+//go:embed bytes.txt
+// note before the blank line
+
+var detachedCommentThenBlank []byte
+
+//go:embed static/a.txt
+
+// note after the blank line
+var detachedBlankThenComment string
+
+var (
+	//go:embed static/a.txt
+
+	detachedBlock string
+)
+
+//go:embed detached.txt
+
+var detachedOnly []byte
+
+// A //go:embed directive may also sit between the var keyword and the
+// declared name; cmd/compile takes the pragma at the name.
+var
+//go:embed aftervar.txt
+afterVarString string
+
+var
+//go:embed aftervar.txt
+afterVarBytes []byte
+
+var
+//go:embed aftervar.txt
+afterVarFS embed.FS
 
 func main() {
 	if empty != "" || string(tiny) != "x\n" {
@@ -193,8 +259,48 @@ func main() {
 	})
 	fmt.Printf("variables: %s|%s|%s|%s|%s|%s", text, bytes, namedText, aliasedText, namedData, initialized)
 	fmt.Printf("elem: %s|%d/%d %s|%d/%d\n", elemText, len(elemText), cap(elemText), elemNamed, len(elemNamed), cap(elemNamed))
+	dupFS, _ := dupAssets.ReadFile("static/a.txt")
+	fmt.Printf("dup: %s|%s|%s|%s|%s|%s", dupPattern, dupGlob, dupQuoted, dupLines, dupElem, dupFS)
 	fmt.Printf("ignored: %q %q\n", tabSeparated, nbspSeparated)
+	fmt.Printf("detached: %q|%q|%q|%q|%q\n", detachedBlank, detachedCommentThenBlank, detachedBlankThenComment, detachedBlock, detachedOnly)
+	afterFS, _ := afterVarFS.ReadFile("aftervar.txt")
+	fmt.Printf("aftervar: %q|%q|%q\n", afterVarString, afterVarBytes, afterFS)
 	fmt.Printf("raw: %s", rawPattern)
+}
+-- obfuscate/genov/main.go --
+// Command genov copies the standard library's embed source to a differently
+// named backing file and writes an -overlay file replacing the listed source
+// with it.
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+)
+
+func main() {
+	src := filepath.Join(os.Getenv("GOROOT"), "src", "embed", "embed.go")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		panic(err)
+	}
+	backing, err := filepath.Abs("embed_copy.txt")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(backing, data, 0o666); err != nil {
+		panic(err)
+	}
+	overlay, err := json.Marshal(struct{ Replace map[string]string }{
+		map[string]string{src: backing},
+	})
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile("overlay.json", overlay, 0o666); err != nil {
+		panic(err)
+	}
 }
 -- obfuscate/string.txt --
 GARBLE_EMBED_STRING_SECRET_194
@@ -203,6 +309,10 @@ GARBLE_EMBED_STRING_SECRET_194
 x
 -- obfuscate/ignored.txt --
 GARBLE_IGNORED_SEPARATOR_SECRET_194
+-- obfuscate/detached.txt --
+GARBLE_DETACHED_SECRET_194
+-- obfuscate/aftervar.txt --
+GARBLE_AFTERVAR_SECRET_194
 -- obfuscate/bytes.txt --
 GARBLE_EMBED_BYTES_SECRET_194
 -- obfuscate/raw pattern.txt --
@@ -243,5 +353,13 @@ variables: GARBLE_EMBED_STRING_SECRET_194
 elem: GARBLE_EMBED_BYTES_SECRET_194
 |30/30 GARBLE_EMBED_BYTES_SECRET_194
 |30/30
+dup: GARBLE_EMBED_STRING_SECRET_194
+|GARBLE_EMBED_BYTES_SECRET_194
+|GARBLE_EMBED_STRING_SECRET_194
+|GARBLE_EMBED_BYTES_SECRET_194
+|GARBLE_EMBED_BYTES_SECRET_194
+|GARBLE_FS_SECRET_194
 ignored: "" ""
+detached: "GARBLE_EMBED_STRING_SECRET_194\n"|"GARBLE_EMBED_BYTES_SECRET_194\n"|"GARBLE_FS_SECRET_194\n"|"GARBLE_FS_SECRET_194\n"|"GARBLE_DETACHED_SECRET_194\n"
+aftervar: "GARBLE_AFTERVAR_SECRET_194\n"|"GARBLE_AFTERVAR_SECRET_194\n"|"GARBLE_AFTERVAR_SECRET_194\n"
 raw: GARBLE_RAW_PATTERN_SECRET_194

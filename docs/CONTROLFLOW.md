@@ -595,16 +595,26 @@ _s2a_l4:
 
 ### Caveats
 
-* Obfuscation breaks the lazy iteration over maps. See: [ssa2ast/polyfill.go](../internal/ssa2ast/polyfill.go)
+* A flattened map range snapshots the keys before iterating. Entries removed before they are
+  reached are skipped, as in plain Go, but entries created during iteration are never produced.
+  The Go specification allows an iteration to skip entries added while it runs.
+  If a key type can contain NaN (including interface keys), Garble warns and skips
+  flattening that function. A lookup cannot distinguish a NaN key from a deleted key.
 * A value that has to survive a block boundary is declared once for the whole flattened function.
   That declaration cannot be written when neither the value's type nor an unnamed equivalent is
   writable from the converted file, for example a methodless unexported named basic type of another
   package, or a pointer to an unexported struct of another package. An exported named type of
-  another package is writable, and an unexported one whose exported method set is all the value
+  another package is writable, as is an exported alias identical to the value's type: a value whose
+  source declaration uses an exported alias of another package's unexported type keeps that alias
+  in the generated declaration. An unexported type whose exported method set is all the value
   needs is declared through an emulated interface, so values of those types do cross block
   boundaries. When the declaration cannot be written, the build fails with an error naming the
   function, the variable and the type; keep that value inside one block, or remove the directive
   from the function.
+* A constant of an unexported named basic type from another package keeps its declared type
+  when it is boxed or converted. The generated file carries the type through an exported
+  alias identical to it or an exported constant of that exact type in its declaring package;
+  a constant of such a type with neither fails the build with an error naming its type.
 * A `defer` inside a range-over-func loop body keeps its function as written, and the build prints
   a warning naming it. go/ssa lowers such a loop with a synthetic `ssa:deferstack()` call in the
   enclosing function and attaches the load of that cell to the deferred call, so the loop body runs

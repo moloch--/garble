@@ -4,10 +4,32 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
 )
+
+// The patched Go driver preserves Garble's flags and "toolexec" command,
+// replacing only the tool and its arguments with a NUL-terminated argument list.
+// Unlike JSON strings, it preserves arbitrary bytes in Unix paths.
+func readToolArgs(args []string) ([]string, error) {
+	if len(args) == 1 && strings.HasPrefix(args[0], "@") {
+		data, err := os.ReadFile(args[0][1:])
+		if err != nil {
+			return nil, fmt.Errorf("cannot read tool arguments: %w", err)
+		}
+		list, ok := strings.CutSuffix(string(data), "\x00")
+		if !ok {
+			return nil, fmt.Errorf("unterminated tool argument list")
+		}
+		args = strings.Split(list, "\x00")
+	}
+	if len(args) == 0 || args[0] == "" {
+		return nil, fmt.Errorf("missing toolexec tool")
+	}
+	return args, nil
+}
 
 // Source rewriting can grow an argument list which was small enough for Go
 // to pass directly. Only objabi.Flagparse tools understand these response files.

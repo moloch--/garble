@@ -14,7 +14,6 @@ import (
 	"flag"
 	"fmt"
 	"go/token"
-	"go/types"
 	"go/version"
 	"io"
 	"io/fs"
@@ -111,6 +110,32 @@ var booleanFlags = map[string]bool{
 	"-test.fullpath":  true,
 	"-test.short":     true,
 	"-test.v":         true,
+}
+
+// linkerBooleanFlags is obtained from 'go tool link -help' as of Go 1.27.
+var linkerBooleanFlags = map[string]bool{
+	"-a":             true,
+	"-asan":          true,
+	"-aslr":          true,
+	"-bindnow":       true,
+	"-c":             true,
+	"-checklinkname": true,
+	"-compressdwarf": true,
+	"-d":             true,
+	"-debugnosplit":  true,
+	"-dumpdep":       true,
+	"-e":             true,
+	"-f":             true,
+	"-g":             true,
+	"-h":             true,
+	"-linkshared":    true,
+	"-msan":          true,
+	"-n":             true,
+	"-pruneweakmap":  true,
+	"-race":          true,
+	"-s":             true,
+	"-v":             true,
+	"-w":             true,
 }
 
 var flagSet = flag.NewFlagSet("garble", flag.ExitOnError)
@@ -260,6 +285,8 @@ func mainErr(args []string) error {
 		}
 		writeGarbleVersion(os.Stdout)
 		return nil
+	case "export":
+		return commandExport(args)
 	case "reverse":
 		return commandReverse(args)
 	case "map":
@@ -300,6 +327,10 @@ func mainErr(args []string) error {
 
 	case "toolexec":
 		sharedTempDir = os.Getenv("GARBLE_SHARED")
+		args, err := readToolArgs(args)
+		if err != nil {
+			return err
+		}
 		methodNamesFile := ""
 		_, tool := filepath.Split(args[0])
 		if runtime.GOOS == "windows" {
@@ -348,13 +379,23 @@ func mainErr(args []string) error {
 		switch tool {
 		case "compile", "asm":
 			certificates := make(map[string]string, len(tf.literalGlobalInits))
-			// Libraries and future plugins can reference globals outside this live graph.
-			// Compiler -shared is only PIC, including ordinary Darwin arm64 executables.
-			if tool == "compile" && !sharedCache.strongLiteralInit() {
+			if tool == "compile" {
+				// Libraries and future plugins can reference globals outside this live graph.
+				// Compiler -shared is only PIC, including ordinary Darwin arm64 executables.
+				strong := sharedCache.strongLiteralInit()
 				for _, init := range tf.literalGlobalInits {
+					if init.IfStatic {
+						// A replacement is a strong assignment, independent of
+						// the weak-call optimization for ordinary literal inits.
+						certificates["-X "+init.Global.Name] = init.Factory
+						continue
+					}
+					if strong {
+						continue
+					}
 					// Aliases can coalesce with another package's BSS definition,
 					// losing the R_KEEP edge that retains the owner's initializer.
-					if tf.linknamedGlobals[tf.info.Defs[init.Global].(*types.Var)] {
+					if tf.linknamedGlobals[tf.info.Defs[init.Global]] {
 						continue
 					}
 					certificates[init.Global.Name] = init.Factory
@@ -384,7 +425,7 @@ func mainErr(args []string) error {
 					return err
 				}
 			}
-			if sharedCache.RuntimePkgPathMap == "" && sharedCache.SymbolMap == "" && len(certificates) == 0 {
+			if sharedCache.RuntimePkgPathMap == "" && sharedCache.SymbolMap == "" && len(certificates) == 0 && !tf.hasEmbeddedNames {
 				break
 			}
 			patch, name := patcher.PatchCompiler, "compiler"
@@ -524,7 +565,7 @@ func toolexecCmd(command string, args []string) (*exec.Cmd, error) {
 	}
 	// Split the flags from the package arguments, since we'll need
 	// to run 'go list' on the same set of packages.
-	flags, args := splitFlagsFromArgs(args)
+	flags, args := splitFlagsFromArgs(args, booleanFlags)
 	var trailingFlags []string
 	if command == "test" {
 		// Go accepts test and build flags after the package list as well.
@@ -597,18 +638,25 @@ This command wraps "go %s". Below is its help:
 	sharedCache.ForwardBuildFlags, _ = filterForwardBuildFlags(allFlags)
 	if command == "test" {
 		sharedCache.ForwardBuildFlags = append(sharedCache.ForwardBuildFlags, "-test")
+	}
+
+	if err := fetchGoEnv(); err != nil {
+		return nil, err
+	}
+
+	if command == "test" {
 		// cmd/go enables coverage for -coverprofile by itself, without -cover,
 		// and then instruments the package and links runtime/coverage. The
 		// listing has to request that same coverage import graph; otherwise
 		// runtime/coverage is compiled without any listing entry and the build
 		// fails with "TOOLEXEC_IMPORTPATH package not found in listed packages".
-		if hasCoverProfileFlag(allFlags) && !hasCoverBuildFlag(sharedCache.ForwardBuildFlags) {
+		// The request can also come from GOFLAGS, which cmd/go applies on its
+		// own; the forwarded flags drop -coverprofile, so check both the
+		// command-line flags and the effective ones including GOFLAGS.
+		effective := effectiveBuildFlags(sharedCache.GoEnv.GOFLAGS, sharedCache.ForwardBuildFlags)
+		if (hasCoverProfileFlag(allFlags) || hasCoverProfileFlag(effective)) && !hasCoverBuildFlag(effective) {
 			sharedCache.ForwardBuildFlags = append(sharedCache.ForwardBuildFlags, "-cover")
 		}
-	}
-
-	if err := fetchGoEnv(); err != nil {
-		return nil, err
 	}
 
 	if flagLiterals {
@@ -701,7 +749,7 @@ This command wraps "go %s". Below is its help:
 		return nil, listErr
 	}
 
-	if sharedCache.MainLinknameTargets, err = mainLinknameTargets(); err != nil {
+	if sharedCache.MainLinknameTargets, sharedCache.LinknameReferrers, err = scanLinknameTargets(); err != nil {
 		return nil, err
 	}
 
@@ -766,20 +814,17 @@ This command wraps "go %s". Below is its help:
 	//
 	//	-toolexec='/binary dir/garble' -tiny toolexec
 	//
-	// We quote the absolute path to garble if it contains spaces.
-	// We can add extra flags to the end of the same -toolexec argument.
-	var toolexecFlag strings.Builder
-	toolexecFlag.WriteString("-toolexec=")
-	quotedExecPath, err := cmdgoQuotedJoin([]string{execPath})
+	// We quote every argument, including the absolute path to garble and the
+	// values of forwarded flags, if it contains spaces or quotes.
+	toolexecArgs := append([]string{execPath}, garbleFlagArgs(false)...)
+	quotedToolexec, err := cmdgoQuotedJoin(toolexecArgs)
 	if err != nil {
-		// Can only happen if the absolute path to the garble binary contains
-		// both single and double quotes. Seems extremely unlikely.
+		// Can only happen if a forwarded path contains both single and double
+		// quotes. Seems extremely unlikely, except for -debugdir.
 		return nil, err
 	}
-	toolexecFlag.WriteString(quotedExecPath)
-	appendFlags(&toolexecFlag, false)
-	toolexecFlag.WriteString(" toolexec")
-	goArgs = append(goArgs, toolexecFlag.String())
+	toolexecFlag := "-toolexec=" + quotedToolexec + " toolexec"
+	goArgs = append(goArgs, toolexecFlag)
 
 	if flagControlFlow {
 		goArgs = append(goArgs, "-debug-actiongraph", filepath.Join(sharedTempDir, actionGraphFileName))
@@ -800,7 +845,14 @@ This command wraps "go %s". Below is its help:
 	goArgs = append(goArgs, args...)
 	goArgs = append(goArgs, testArgs...)
 
-	return exec.Command("go", goArgs...), nil
+	goCmd, err := patcher.PatchGo(sharedCache.GoEnv.GOROOT, sharedCache.GoEnv.GOVERSION, sharedCache.CacheDir, sharedTempDir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot get modified Go driver: %w", err)
+	}
+	cmd := exec.Command(goCmd, goArgs...)
+	// The cached driver is outside GOROOT; keep the selected toolchain root.
+	cmd.Env = append(os.Environ(), "GOROOT="+sharedCache.GoEnv.GOROOT)
+	return cmd, nil
 }
 
 // splitTestArgs separates the explicit pass-through arguments, keeping the
@@ -948,6 +1000,7 @@ The following commands are supported:
 	install        replace "go install"
 	test           replace "go test"
 	run            replace "go run"
+	export         export obfuscated library source for use with Go
 	reverse        de-obfuscate output such as stack traces
 	map            describe how names are obfuscated, as JSON
 	bug            start a bug report
@@ -1001,13 +1054,25 @@ func filterForwardBuildFlags(flags []string) (filtered []string, firstUnknown st
 	return filtered, firstUnknown
 }
 
+// coverFlagName returns the name of the flag token arg, without leading dashes
+// or an attached value. An argument which is not flag-shaped is a package
+// argument or another flag's value, such as the build tag in "-tags covermode",
+// and names no flag at all.
+func coverFlagName(arg string) string {
+	if !strings.HasPrefix(arg, "-") {
+		return ""
+	}
+	name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+	return name
+}
+
 // hasCoverProfileFlag reports whether args ask the test binary to write a
 // coverage profile. cmd/go enables coverage for that request on its own, so it
 // changes the imports of the build even when no coverage build flag is passed.
 func hasCoverProfileFlag(args []string) bool {
 	for _, arg := range args {
-		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if name == "coverprofile" || name == "test.coverprofile" {
+		switch coverFlagName(arg) {
+		case "coverprofile", "test.coverprofile":
 			return true
 		}
 	}
@@ -1015,11 +1080,11 @@ func hasCoverProfileFlag(args []string) bool {
 }
 
 // hasCoverBuildFlag reports whether one of the forwarded build flags already
-// enables coverage, in which case the listing needs no extra -cover.
+// enables coverage, in which case the listing needs no extra -cover. Only flag
+// tokens count: a value of another flag can carry the same spelling.
 func hasCoverBuildFlag(flags []string) bool {
 	for _, arg := range flags {
-		name, _, _ := strings.Cut(arg, "=")
-		switch strings.TrimLeft(name, "-") {
+		switch coverFlagName(arg) {
 		case "cover", "covermode", "coverpkg":
 			return true
 		}
@@ -1054,30 +1119,48 @@ func rejectUnknownBuildFlags(flags []string) error {
 // For now, since those confusing flags are always followed by more flags,
 // iterating in reverse order works around them entirely. Source overlays can
 // have arbitrary backing-file names; cmd/go identifies them in -trimpath.
-func splitFlagsFromFiles(all []string, ext string) (flags, paths []string) {
-	var overlayFiles map[string]bool
-	for rewrite := range strings.SplitSeq(flagValue(all, "-trimpath"), ";") {
+// Return its per-file rewrites too. In particular, cmd/go runs the assembler
+// from the package directory, where a relative -overlay path may not resolve.
+func splitFlagsFromFiles(all []string, ext string) (flags, paths []string, listed map[string]string) {
+	// cmd/go supplies the first -trimpath, before any user tool flags.
+	var trimpath string
+	for value := range flagValues(all, "-trimpath") {
+		trimpath = value
+		break
+	}
+	for rewrite := range strings.SplitSeq(trimpath, ";") {
 		from, to, ok := strings.Cut(rewrite, "=>")
 		if ok && strings.HasSuffix(to, ext) {
-			if overlayFiles == nil {
-				overlayFiles = make(map[string]bool)
+			if listed == nil {
+				listed = make(map[string]string)
 			}
-			overlayFiles[filepath.Clean(from)] = true
+			listed[filepath.Clean(from)] = filepath.Base(to)
 		}
 	}
 	for i := len(all) - 1; i >= 0; i-- {
 		arg := all[i]
 		isFile := strings.HasSuffix(arg, ext)
-		if !isFile && len(overlayFiles) > 0 {
+		if !isFile && len(listed) > 0 {
 			abs, err := filepath.Abs(arg)
-			isFile = err == nil && overlayFiles[abs]
+			isFile = err == nil && listed[abs] != ""
 		}
 		if strings.HasPrefix(arg, "-") || !isFile {
 			cutoff := i + 1 // arg is a flag, not a path
-			return all[:cutoff:cutoff], all[cutoff:]
+			return all[:cutoff:cutoff], all[cutoff:], listed
 		}
 	}
-	return nil, all
+	return nil, all, listed
+}
+
+// listedBasename keeps the source name used by go list, even when cmd/go
+// passes a differently named overlay backing file to the tool.
+func listedBasename(listed map[string]string, path string) string {
+	if len(listed) > 0 {
+		if abs, err := filepath.Abs(path); err == nil && listed[abs] != "" {
+			return listed[abs]
+		}
+	}
+	return filepath.Base(path)
 }
 
 // flagValue retrieves the value of a flag such as "-foo", from strings in the

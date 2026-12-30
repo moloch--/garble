@@ -59,17 +59,63 @@ Some use cases for Go require sharing a Go binary with the end user.
 If the source code for the binary is private or requires a purchase,
 its obfuscation can help discourage reverse engineering.
 
-A similar use case is a Go library whose source is private or purchased.
-Since Go libraries cannot be imported in binary form, and Go plugins
-[have their shortcomings](https://github.com/golang/go/issues/19282),
-sharing obfuscated source code becomes an option.
-See [#369](https://github.com/burrowers/garble/issues/369).
+For private Go libraries, you can [export obfuscated source](#exporting-libraries)
+that consumers import and build with the ordinary Go toolchain.
 
 Obfuscation can also help with aspects entirely unrelated to licensing.
 For example, the `-tiny` flag can make binaries 15% smaller,
 similar to the [common practice in Android](https://developer.android.com/build/shrink-code#obfuscate) to reduce app sizes.
 Obfuscation has also helped some open source developers work around
 anti-virus scans incorrectly treating Go binaries as malware.
+
+### Exporting libraries
+
+To share a pure-Go library as obfuscated source, run this from the module
+root with `GOFLAGS` unset. The destination directory must not already exist.
+
+```sh
+garble export out ./...
+```
+
+For a module named `example.com/library`, distribute the contents of
+`out/example.com/library`. Consumers keep their existing imports and build
+with the standard Go toolchain. They don't need Garble.
+
+**One export includes all custom build tags and supported platforms.**
+For example, if your library has implementations guarded by `//go:build purego`
+and `//go:build !purego`, both are included. Consumers can build the same
+source with `go build` or `go build -tags=purego`. The export command takes
+no `-tags` flag.
+
+Garble keeps the public API, documentation, license notices, module files and
+embedded assets. It renames private identifiers and internal package paths
+and removes implementation comments and source positions. Nested `internal`
+directories retain their original import restrictions. Add `-literals`
+before `export` to obfuscate literals. Embedded assets, platform-dependent
+expressions and some literals needed for correct slice and array sizes stay
+readable. Code that relies on private names through reflection may break.
+
+Garble groups tag combinations that select the same files. For example,
+`//go:build fast || debug` needs only two builds per platform if nothing else
+distinguishes the tags. Independent tags can still produce many combinations.
+Before publishing, Garble builds the exported module and compares its public
+Go API with the original for each representative build.
+If validation fails, the destination stays untouched.
+
+To reproduce an export, use the same source files, dependencies, Garble
+version, Go toolchain and experiment settings, and flags including a fixed
+seed. Moving the source tree or changing the host platform or CPU feature
+levels leaves the exported paths and file contents unchanged.
+
+Export uses `CGO_ENABLED=0` and fixed architecture feature levels. It skips
+files marked `//go:build ignore`. Files guarded by the `cgo`, `race`, `msan`, `asan`,
+`boringcrypto` or `goexperiment.*` build tags, by architecture feature-level
+tags that are not true at every feature level (such as `amd64.v3`), or importing
+`"C"`, are rejected because export cannot reproduce every mode a consumer may
+select.
+Assembly, local module replacements, workspace-only dependencies,
+`//go:linkname`, `-tiny`, `-debugdir` and experimental control-flow
+obfuscation are unsupported.
 
 ### Word-list naming
 
@@ -207,6 +253,9 @@ as it has to obfuscate each package for the first time. This is akin to clearing
 Garble also makes use of its own cache to reuse work, akin to Go's `GOCACHE`.
 It defaults to a directory under your user's cache directory,
 such as `~/.cache/garble`, and can be placed elsewhere by setting `GARBLE_CACHE`.
+It also stores patched copies of the Go driver, compiler, assembler, and linker
+there without changing the installed toolchain. The patched driver and Garble
+use response files for long tool invocations, including on Windows.
 
 ### Determinism and seeds
 
@@ -243,7 +292,13 @@ to document the current shortcomings of this tool.
   and otherwise they are initialized in the lexical order of their import paths.
   Since garble obfuscates import paths, this lexical order may change arbitrarily.
 
-* Go plugins are not currently supported; see [#87](https://github.com/burrowers/garble/issues/87).
+* Go plugins have experimental support on Linux/amd64 with cgo.
+  Build both the host and the plugin with the same Go and garble versions,
+  identical shared dependencies, and the same explicit `-seed` and garble flags.
+  Without a fixed seed, `-buildmode=plugin` can change the names of shared packages.
+  The plugin path and names of exported functions and variables in its main
+  package remain visible so that `plugin.Lookup` works. Mixing garbled and
+  ordinary Go builds is unsupported.
 
 * Garble requires `git` to patch the linker. That can be avoided once go-gitdiff
   supports [non-strict patches](https://github.com/bluekeyes/go-gitdiff/issues/30).

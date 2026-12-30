@@ -14,26 +14,26 @@ import (
 // use the same spelling as the source, including during literal obfuscation.
 func transformRuntimeMetadataNames(lpkg *listedPackage, file *ast.File) {
 	consumer := lpkg.baseImportPath()
+	if consumer == "net/http" {
+		// Limit these literals to their standard library consumers. The same
+		// text elsewhere can be ordinary program data.
+		if body := topLevelFuncBody(file, "relevantCaller"); body != nil {
+			rewriteHTTPString(body, "net/http.", lpkg.obfuscatedImportPath()+".")
+		}
+		if body := topLevelFuncBody(file, "knownRoundTripperImpl"); body != nil {
+			rewriteHTTPString(body, "*http2.Transport", "*"+http2PackageName()+".Transport")
+		}
+		return
+	}
 	var root ast.Node = file
 	switch consumer {
 	case "runtime", "runtime/pprof", "testing":
-	case "reflect", "net/http":
-		// Limit these literals to their stack frame consumers. The same
-		// text elsewhere can be ordinary program data.
-		target := "valueMethodName"
-		if consumer == "net/http" {
-			target = "relevantCaller"
-		}
-		root = nil
-		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == target && fn.Body != nil {
-				root = fn.Body
-				break
-			}
-		}
-		if root == nil {
+	case "reflect":
+		body := topLevelFuncBody(file, "valueMethodName")
+		if body == nil {
 			return
 		}
+		root = body
 	default:
 		return
 	}
@@ -47,11 +47,6 @@ func transformRuntimeMetadataNames(lpkg *listedPackage, file *ast.File) {
 			panic(err)
 		}
 		switch consumer {
-		case "net/http":
-			if value == "net/http." {
-				literal.Value = strconv.Quote(lpkg.obfuscatedImportPath() + ".")
-			}
-			return true
 		case "testing":
 			if value != "runtime.gopanic" {
 				return true
@@ -80,4 +75,25 @@ func transformRuntimeMetadataNames(lpkg *listedPackage, file *ast.File) {
 		literal.Value = strconv.Quote(value)
 		return true
 	})
+}
+
+func topLevelFuncBody(file *ast.File, name string) *ast.BlockStmt {
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == name && fn.Body != nil {
+			return fn.Body
+		}
+	}
+	return nil
+}
+
+func rewriteHTTPString(body *ast.BlockStmt, from, to string) {
+	for node := range ast.Preorder(body) {
+		lit, ok := node.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			continue
+		}
+		if value, err := strconv.Unquote(lit.Value); err == nil && value == from {
+			lit.Value = strconv.Quote(to)
+		}
+	}
 }

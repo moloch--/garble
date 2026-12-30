@@ -11,12 +11,41 @@ import (
 	"testing"
 )
 
+func TestListedPackagesLazyDecode(t *testing.T) {
+	original := newListedPackages()
+	for _, path := range []string{"a", "b"} {
+		original.set(path, &listedPackage{ImportPath: path, Name: path})
+	}
+	data, err := original.MarshalMsg(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded listedPackages
+	if rest, err := decoded.UnmarshalMsg(data); err != nil || len(rest) != 0 {
+		t.Fatalf("decode: %v, remainder %d", err, len(rest))
+	}
+	if !decoded.has("a") || decoded.has("missing") || len(decoded.entries) != 0 {
+		t.Fatal("package lookup should only consult the index")
+	}
+	a, ok := decoded.get("a")
+	if !ok || a.Name != "a" || len(decoded.entries) != 1 {
+		t.Fatalf("expected only a to be decoded, got %v", decoded.entries)
+	}
+	decoded.set("b", &listedPackage{Name: "replacement"})
+	if all := decoded.all(); len(all) != 2 || all["a"] != a || all["b"].Name != "replacement" {
+		t.Fatalf("lost decoded or replaced package: %v", all)
+	}
+	if _, err := decoded.UnmarshalMsg(data[:len(data)-1]); err == nil {
+		t.Fatal("accepted a truncated payload")
+	}
+}
+
 func TestListedTestMainCacheRoundTrip(t *testing.T) {
 	original := listedPackage{
 		Name:       "main",
 		ImportPath: "example/p.test",
 		BuildID:    "test-main-build",
-		Module:     &listedModule{Path: "example", Version: "v1.2.3"},
+		Module:     &listedModule{Path: "example", Version: "v1.2.3", GoVersion: "1.21"},
 
 		Imports:   []string{"testing", "example/p"},
 		ImportMap: map[string]string{"example/p": "example/p [example/p.test]"},
@@ -35,6 +64,31 @@ func TestListedTestMainCacheRoundTrip(t *testing.T) {
 	}
 	if decoded.toObfuscate() {
 		t.Fatal("a test main with no compiled files must remain unobfuscated")
+	}
+}
+
+func TestPortableSimdPackagesKeepNames(t *testing.T) {
+	// The compiler's midway pass matches the portable SIMD API by its literal
+	// package paths and declaration names, so those standard packages keep
+	// their names. A user module with the same path is still obfuscated.
+	for _, path := range []string{"simd", "simd/internal/bridge", "simd [simd.test]"} {
+		pkg := &listedPackage{
+			Name:            "simd",
+			ImportPath:      path,
+			Standard:        true,
+			CompiledGoFiles: []string{"file.go"},
+		}
+		if pkg.toObfuscate() {
+			t.Errorf("standard package %q must keep its names", path)
+		}
+	}
+	user := &listedPackage{
+		Name:            "simd",
+		ImportPath:      "simd",
+		CompiledGoFiles: []string{"file.go"},
+	}
+	if !user.toObfuscate() {
+		t.Error("a non-standard package named simd must stay obfuscated")
 	}
 }
 
@@ -59,9 +113,8 @@ func TestTestVariantNamesLikePlainPackage(t *testing.T) {
 	pkgs := newListedPackages()
 	pkgs.set(plain.ImportPath, plain)
 	pkgs.set(variant.ImportPath, variant)
-	old := sharedCache
+	restoreOnCleanup(t, &sharedCache)
 	sharedCache = &sharedCacheType{ListedPackages: pkgs}
-	t.Cleanup(func() { sharedCache = old })
 
 	if got := variant.namingPackage(); got != plain {
 		t.Fatalf("naming package = %q, want the plain package %q", got.ImportPath, plain.ImportPath)

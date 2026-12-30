@@ -134,31 +134,31 @@ func addGarbleToHash(inputHash []byte) [sha256.Size]byte {
 	return sumBuffer
 }
 
-// appendFlags writes garble's own flags to w in string form.
-// Errors are ignored, as w is always a buffer or hasher.
-// If forBuildHash is set, only the flags affecting a build are written.
-func appendFlags(w io.Writer, forBuildHash bool) {
+// garbleFlagArgs returns the garble flags in the form forwarded to tool
+// processes in both the build hash and the -toolexec command line.
+func garbleFlagArgs(forBuildHash bool) []string {
+	var args []string
 	if flagReflectTable == reflectTableEncoded {
-		io.WriteString(w, " -reflect-table=encoded")
+		args = append(args, "-reflect-table=encoded")
 	}
 	if flagLiterals {
-		io.WriteString(w, " -literals")
+		args = append(args, "-literals")
 	}
 	if flagLiteralsShared {
-		io.WriteString(w, " -literals-shared")
+		args = append(args, "-literals-shared")
 	}
 	if flagLiteralsSharedShort {
-		io.WriteString(w, " -literals-shared-short")
+		args = append(args, "-literals-shared-short")
 	}
 	if flagTiny {
-		io.WriteString(w, " -tiny")
+		args = append(args, "-tiny")
 	}
 	if flagDebug && !forBuildHash {
 		// -debug doesn't affect the build result at all,
 		// so don't give it separate entries in the build cache.
 		// If the user really wants to see debug info for already built deps,
 		// they can use "go clean cache" or the "-a" build flag to rebuild.
-		io.WriteString(w, " -debug")
+		args = append(args, "-debug")
 	}
 	if flagDebugDir != "" && !forBuildHash {
 		// -debugdir is a bit special.
@@ -167,15 +167,24 @@ func appendFlags(w io.Writer, forBuildHash bool) {
 		//
 		// For build hashes, skip the flag entirely, as it doesn't affect
 		// obfuscation output.
-		io.WriteString(w, " -debugdir=")
-		io.WriteString(w, flagDebugDir)
+		args = append(args, "-debugdir="+flagDebugDir)
 	}
 	if flagSeed.present() {
-		io.WriteString(w, " -seed=")
-		io.WriteString(w, flagSeed.String())
+		args = append(args, "-seed="+flagSeed.String())
 	}
 	if flagControlFlow && forBuildHash {
-		io.WriteString(w, " -ctrlflow")
+		args = append(args, "-ctrlflow")
+	}
+	return args
+}
+
+// appendFlags writes garble's own flags to w in string form.
+// Errors are ignored, as w is always a buffer or hasher.
+// If forBuildHash is set, only the flags affecting a build are written.
+func appendFlags(w io.Writer, forBuildHash bool) {
+	for _, arg := range garbleFlagArgs(forBuildHash) {
+		io.WriteString(w, " ")
+		io.WriteString(w, arg)
 	}
 	if literals.TestObfuscator != "" && forBuildHash {
 		io.WriteString(w, literals.TestObfuscator)
@@ -243,6 +252,17 @@ func entryOffKey() uint32 {
 	return runtimeHashWithCustomSalt([]byte("entryOffKey"))
 }
 
+// hashWithBuildSalt gives a name the same spelling across packages, even
+// when the packages can be built and cached independently.
+func hashWithBuildSalt(domain, name string) string {
+	salt := []byte(domain)
+	if !flagSeed.present() {
+		withGarble := addGarbleToHash(salt)
+		salt = withGarble[:]
+	}
+	return hashWithCustomSalt(salt, name)
+}
+
 func hashWithPackage(pkg *listedPackage, name string) string {
 	return hashWithListingIdentity(pkg.namingPackage(), name)
 }
@@ -268,10 +288,11 @@ func hashWithListingIdentity(pkg *listedPackage, name string) string {
 // allows converting between struct types across packages.
 // Hashing struct field names differently between packages would break that.
 //
-// We hash field names with the "identity" struct type as a salt
-// so that the same field name used in different struct types is obfuscated differently.
-// In practice this means omitting struct field tags and unaliasing field types,
-// given that those do not affect whether two types are identical.
+// [obfuscatedFieldName] uses this hash for ordinary named fields. Embedded
+// fields and fields that hide promoted methods follow their declarations.
+//
+// We salt field names with the struct layout so the same name can be
+// obfuscated differently in structs with different fields.
 func hashWithStruct(strct *types.Struct, field *types.Var) string {
 	if isReflectHeaderDataField(strct, field) {
 		// cmd/compile treats a store into this field as an escape to the heap
@@ -281,23 +302,82 @@ func hashWithStruct(strct *types.Struct, field *types.Var) string {
 		// map entry to recover it, so this one name stays as written.
 		return field.Name()
 	}
-	// Here we use a bundled and modified version of x/tools/go/types/typeutil.NewHasher.Hash
-	// which includes two crucial modifications:
-	//
-	//   * struct field tags are not hashed
-	//   * named types are hashed by name rather than by pointer
-	//
-	// TODO: rethink once the proposed go/types.Hash API in https://go.dev/issue/69420 is merged.
-	salt := strconv.AppendUint(nil, uint64(typeutil_hash(strct)), 32)
+	if isCPUFeatureGuardField(strct, field) {
+		// cmd/compile's cpufeatures pass recognizes a guard on internal/cpu.X86
+		// and switches on the loaded field's name to derive the CPU features of
+		// the guarded block. The symbol check is translated through the symbol
+		// map, while a hashed field name has no entry to recover it.
+		return field.Name()
+	}
+	salt := strconv.AppendUint(nil, uint64(structFieldSalt(strct)), 32)
 
 	// If the user provided us with an obfuscation seed,
-	// we only use the identity struct type as a salt.
+	// we use the struct field layout as the entire salt.
 	// Otherwise, we add garble's own inputs to the salt as a fallback.
 	if !flagSeed.present() {
 		withGarbleHash := addGarbleToHash(salt)
 		salt = withGarbleHash[:]
 	}
 	return hashWithCustomSalt(salt, field.Name())
+}
+
+// structFieldSalt preserves the struct case of Garble's former type hasher.
+// Field types are omitted so a generic struct and its instantiations agree.
+// Tags are omitted so that conversions between differently tagged structs
+// keep working. Each name is weighted by its position.
+// Derived from golang.org/x/tools/go/types/typeutil.
+func structFieldSalt(strct *types.Struct) uint32 {
+	hash := uint32(9059)
+	for i := range strct.NumFields() {
+		field := strct.Field(i)
+		if field.Embedded() {
+			hash += 8861
+		}
+		var nameHash uint32
+		name := field.Name()
+		for j := 0; j < len(name); j++ {
+			nameHash ^= uint32(name[j])
+			nameHash *= 16777619
+		}
+		hash += (1 + uint32(i)) * nameHash
+	}
+	return hash
+}
+
+// isCPUFeatureGuardField reports whether field is one of the internal/cpu.X86
+// feature flags the compiler's cpufeatures pass switches on. The shape decides
+// this like it does for reflect header fields: a struct holding a
+// CacheLinePad and the bool HasAVX field is the X86 feature struct, so
+// equal-shaped structs keep naming their fields consistently for conversions.
+func isCPUFeatureGuardField(strct *types.Struct, field *types.Var) bool {
+	boolType := types.Typ[types.Bool]
+	if !types.Identical(field.Type(), boolType) {
+		return false
+	}
+	switch field.Name() {
+	case "HasAVX", "HasAVXVNNI", "HasAVX2",
+		"HasAVX512", "HasAVX512F", "HasAVX512CD", "HasAVX512BW", "HasAVX512DQ",
+		"HasAVX512VL", "HasAVX512VPCLMULQDQ", "HasAVX512GFNI", "HasAVX512VNNI",
+		"HasAVX512VBMI", "HasAVX512VBMI2", "HasAVX512BITALG",
+		"HasAVX512VPOPCNTDQ",
+		"HasBMI1", "HasBMI2",
+		"HasAES", "HasADX", "HasERMS", "HasFSRM", "HasFMA", "HasGFNI",
+		"HasOSXSAVE", "HasPCLMULQDQ", "HasPOPCNT", "HasRDTSCP", "HasSHA",
+		"HasSSE3", "HasSSSE3", "HasSSE41", "HasSSE42":
+	default:
+		return false
+	}
+	hasPad, hasAVX := false, false
+	for f := range strct.Fields() {
+		if f.Name() == "HasAVX" && types.Identical(f.Type(), boolType) {
+			hasAVX = true
+		}
+		if tn := namedType(f.Type()); tn != nil && tn.Pkg() != nil &&
+			tn.Pkg().Path() == "internal/cpu" && tn.Name() == "CacheLinePad" {
+			hasPad = true
+		}
+	}
+	return hasPad && hasAVX
 }
 
 // isReflectHeaderDataField reports whether field is the Data field of a struct

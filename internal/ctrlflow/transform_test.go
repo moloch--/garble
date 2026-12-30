@@ -4,6 +4,8 @@
 package ctrlflow
 
 import (
+	"go/ast"
+	"go/token"
 	"testing"
 
 	qt "github.com/go-quicktest/qt"
@@ -43,4 +45,39 @@ func main() {
 			qt.Assert(t, qt.IsNotNil(newFile))
 		}()
 	}
+}
+
+func TestGeneratedFileName(t *testing.T) {
+	fset := token.NewFileSet()
+	file := fset.AddFile("pkg/garble_controlflow.go", -1, 1)
+	files := []*ast.File{{Package: file.Pos(0)}}
+	paths := []string{"overlay/GARBLE_controlflow_1.go"}
+	qt.Assert(t, qt.Equals(generatedFileName(fset, nil, nil), "GARBLE_controlflow.go"))
+	qt.Assert(t, qt.Equals(generatedFileName(fset, files, paths), "GARBLE_controlflow_2.go"))
+}
+
+func TestConvertedInitNames(t *testing.T) {
+	const src = `package main
+var _s2a_init0 int
+
+//garble:controlflow
+func init() { _s2a_init0 = 1 }
+
+//garble:controlflow
+func init() { _s2a_init0++ }
+`
+	_, file, _ := obfuscateSource(t, src, 1)
+	seen := map[string]bool{"_s2a_init0": true, "init": true}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		name := fn.Name.Name
+		if !token.IsIdentifier(name) || seen[name] {
+			t.Fatalf("unexpected initializer name %q", name)
+		}
+		seen[name] = true
+	}
+	qt.Assert(t, qt.HasLen(seen, 4))
 }

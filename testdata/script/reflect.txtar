@@ -5,7 +5,7 @@ exec ./main
 cmp stdout main.stdout
 
 ! binsubstr main$exe 'garble_main.go' 'test/main' 'importedpkg.','IndirectObfuscated' 'IndirectNamedWithoutReflect' 'AliasIndirectNamedWithReflect' 'AliasIndirectNamedWithoutReflect' 'FmtTypeField' 'LocalObfuscated' 'CallResultObfuscated' 'RecurField'
-binsubstr main$exe 'ReflectInDefined' 'ExportedField2' 'unexportedField2' 'IndirectUnobfuscated' 'IndirectNamedWithReflect' 'ForeignNamedType' 'DownstreamField' 'SiblingField' 'anyTableRow' 'PanicCarriedAlpha' 'GenericPanicAlpha' 'InterfacePanicAlpha' 'DepPanicAlpha' 'RecursiveGenericName' 'RecursiveGenericArgName'
+binsubstr main$exe 'ReflectInDefined' 'ExportedField2' 'TypeForValueMap' 'TypeForValueField' 'TypeForValueArg' 'TypeForValueMethod' 'TypeForValueReceiver' 'unexportedField2' 'IndirectUnobfuscated' 'IndirectNamedWithReflect' 'ForeignNamedType' 'DownstreamField' 'SiblingField' 'anyTableRow' 'PanicCarriedAlpha' 'GenericPanicAlpha' 'InterfacePanicAlpha' 'DepPanicAlpha' 'RecursiveGenericName' 'RecursiveGenericArgName'
 stderr '^\*main\.StoredEarly$'
 stderr '^\*main\.TaintedLate$'
 stderr '^\*main\.FirstParam$'
@@ -15,12 +15,17 @@ stdout '^dynamic interface: dynamic-call$'
 ! stderr '^relationship lookup failed$'
 stderr '^main.FirstOnly main.SecondOnly main.MergeFirst main.MergeSecond$'
 ! binsubstr main$exe 'UnusedFirst' 'UnusedSecond'
+binsubstr main$exe 'garble-pkg-order:'
+! binsubstr main$exe 'garble-pkg-order-table:'
 
-# A constant MethodByName must not retain unrelated exported methods.
+# A constant MethodByName must not retain unrelated exported methods, including
+# when the constant sits inside a generic function body from another package.
 exec garble build -o methods-bin$exe ./methods
 exec ./methods-bin$exe
 stdout '^used$'
-! binsubstr methods-bin$exe 'unused-method-marker'
+stdout '^generic-used$'
+stdout '^generic-const$'
+! binsubstr methods-bin$exe 'unused-method-marker' 'generic-unused-marker'
 
 # Keep GOCACHE and the seed so only the linker runs after deleting the Garble
 # cache. It must get the reflected names from the cached archives.
@@ -44,10 +49,53 @@ go build
 exec ./main
 cmp stdout main.stdout
 
+-- ifacemethods/a/a.go --
+package a
+
+type A interface{ m(int) }
+-- ifacemethods/b/b.go --
+package b
+
+type B interface{ m(string) }
+-- ifacemethods/c/c.go --
+package c
+
+type C interface{ m(bool) }
+-- ifacemethods/group/group.go --
+package group
+
+import (
+	"test/main/ifacemethods/a"
+	"test/main/ifacemethods/b"
+	"test/main/ifacemethods/c"
+)
+
+type Both interface {
+	a.A
+	b.B
+}
+
+type Reverse interface {
+	b.B
+	a.A
+}
+
+type Nested interface{ Both }
+
+type Triple interface {
+	a.A
+	b.B
+	c.C
+}
+
 -- method_order.go --
 package main
 
-import "reflect"
+import (
+	"reflect"
+
+	"test/main/ifacemethods/group"
+)
 
 type orderedMethods struct{}
 
@@ -69,7 +117,45 @@ func (genericTypeForReceiver) TypeForGenericMethod() {}
 
 func genericReflectedType[T any]() reflect.Type { return reflect.TypeFor[T]() }
 
+func checkCrossPackageInterfaceOrder() {
+	for _, check := range []struct {
+		name  string
+		typ   reflect.Type
+		first string
+		want  []string
+	}{
+		{"both", reflect.TypeFor[group.Both](), "func(int)", []string{"func(int)", "func(string)"}},
+		{"reverse", reflect.TypeFor[group.Reverse](), "func(int)", []string{"func(int)", "func(string)"}},
+		{"nested", reflect.TypeFor[group.Nested](), "func(int)", []string{"func(int)", "func(string)"}},
+		{"triple", reflect.TypeFor[group.Triple](), "func(int)", []string{"func(int)", "func(string)", "func(bool)"}},
+	} {
+		var sigs []string
+		for i := 0; i < check.typ.NumMethod(); i++ {
+			method := check.typ.Method(i)
+			if method.Name != "m" || method.Index != i {
+				panic("cross-package method identity: " + check.name)
+			}
+			sigs = append(sigs, method.Type.String())
+		}
+		if !reflect.DeepEqual(sigs, check.want) {
+			panic("cross-package method order: " + check.name)
+		}
+		var iterated []string
+		for method := range check.typ.Methods() {
+			iterated = append(iterated, method.Type.String())
+		}
+		if !reflect.DeepEqual(iterated, check.want) {
+			panic("cross-package method iterator order: " + check.name)
+		}
+		method, ok := check.typ.MethodByName("m")
+		if !ok || method.Type.String() != check.first {
+			panic("cross-package MethodByName: " + check.name)
+		}
+	}
+}
+
 func checkMethodOrder() {
+	checkCrossPackageInterfaceOrder()
 	for _, test := range []struct {
 		typ  reflect.Type
 		name string
@@ -205,6 +291,31 @@ func typeForPair[A, B any]() reflect.Type { return reflect.TypeFor[TypeForPair[A
 func typeForClosure[T any]() reflect.Type {
 	return func() reflect.Type { return reflect.TypeFor[T]() }()
 }
+
+// A generic instantiation held as a function value is called without a static
+// callee, so the call site cannot name the types it substitutes: only the
+// instance itself knows them. These routes hold one in a map, a struct field,
+// an argument, a generic method value and a method value of a generic
+// receiver, each with its own struct type.
+type TypeForValueMap struct{ ValueMapField int }
+type TypeForValueField struct{ ValueField int }
+type TypeForValueArg struct{ ValueArgField int }
+type TypeForValueMethod struct{ ValueMethodField int }
+type TypeForValueReceiver struct{ ValueReceiverField int }
+
+type TypeForValueHolder struct{ Fn func() reflect.Type }
+
+var typeForValueMap = map[string]func() reflect.Type{"a": typeForWrapped[TypeForValueMap]}
+var typeForValueField = TypeForValueHolder{Fn: typeForWrapped[TypeForValueField]}
+
+func typeForValuePass(fn func() reflect.Type) reflect.Type { return fn() }
+
+type TypeForValueMethods struct{}
+
+func (TypeForValueMethods) ValueMethod[T any]() reflect.Type { return reflect.TypeFor[T]() }
+
+var typeForValueMethod = map[string]func() reflect.Type{"a": TypeForValueMethods{}.ValueMethod[TypeForValueMethod]}
+var typeForValueReceiver = map[string]func() reflect.Type{"a": TypeForMethod[TypeForValueReceiver]{}.TypeFor}
 
 // A method of a generic type reflects on its receiver's type parameter. go/ssa
 // hands out no body for such a method through MethodValue, and the type
@@ -406,6 +517,11 @@ func main() {
 		{"typeof generic method two params", typeForField(TypeForMethodTwo[TypeForPairArg, TypeOfMethodTwoField]{}.TypeOfSecond(), "MethodArgField")},
 		{"typefor generic method foreign", typeForField(importedpkg.TypeForMethod[TypeForMethodForeignField]{}.TypeFor(), "MethodValueField")},
 		{"typeof generic method foreign", typeForField(importedpkg.TypeForMethod[TypeOfMethodForeignField]{}.TypeOf(), "MethodArgField")},
+		{"typefor value map", typeForField(typeForValueMap["a"](), "ValueMapField")},
+		{"typefor value field", typeForField(typeForValueField.Fn(), "ValueField")},
+		{"typefor value argument", typeForField(typeForValuePass(typeForWrapped[TypeForValueArg]), "ValueArgField")},
+		{"typefor value generic method", typeForField(typeForValueMethod["a"](), "ValueMethodField")},
+		{"typefor value generic receiver", typeForField(typeForValueReceiver["a"](), "ValueReceiverField")},
 	} {
 		fmt.Println(check.label+":", check.got)
 	}
@@ -602,8 +718,11 @@ func main() {
 	fmt.Printf("%v\n", emb)
 	printfWithoutPackage("%#v\n", emb.With)
 
-	// TODO: don't obfuscate the embedded field name here
-	// printfWithoutPackage("%#v\n", importedpkg.ReflectEmbeddingAlias{})
+	// The same embedded alias lives in another package, whose record is resolved
+	// through the shared package cache.
+	aliasType := reflect.TypeOf(importedpkg.ReflectEmbeddingAlias{})
+	aliasField, ok := aliasType.FieldByName("ReflectEmbeddedAlias")
+	fmt.Println("foreign embedded alias:", aliasField.Name, ok)
 
 	indirectReflection(IndirectReflection{})
 	fmt.Println(FmtType{})
@@ -741,9 +860,29 @@ func main() {
 	checkAnyTable()
 	checkCrossPackageAny()
 	checkMapAndChanAny()
+	checkFieldReadAny()
+	checkCommaOkAny()
+	checkSelectSendAny()
 	checkChanTransportAny()
 	checkProducerAny()
 	checkForeignStores()
+	checkClosureCaptureAny()
+	checkClosureLocalAssign()
+	checkClosureParamStores()
+	checkForeignChan()
+	checkLocalReturn()
+	checkCallerContainers()
+	checkArrayValueAny()
+
+	// A field of the same name hides a method promoted from an embedded type.
+	checkHiddenMethods()
+
+	// An embedded field is named after the type or alias it embeds.
+	checkEmbeddedRecords()
+	checkCallbacks()
+
+	// A slice-to-array pointer conversion keeps the elements it converts.
+	checkSliceArrayReflect()
 }
 
 func rangeFuncSequence(yield func(int) bool) {
@@ -1200,6 +1339,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"reflect"
 	"sync"
 
@@ -1680,11 +1820,778 @@ func checkProducerAny() {
 	reportField("method global param any", methodGlobalParamAny, "MethodGlobalParamAlpha")
 }
 
+// A closure can capture an interface-typed parameter whose concrete type is
+// only named at the enclosing function's call site. The capture binds the heap
+// cell through a FreeVar, so the parameter must still be marked reflected for
+// its callers to record the boxed type. Each shape uses its own type and field
+// names, because reflection records a field by the identity of its struct.
+type closureCaptureCopiedRow struct {
+	ClosureCaptureCopiedAlpha string
+}
+
+type closureCaptureNamedRow struct {
+	ClosureCaptureNamedAlpha string
+}
+
+type closureCaptureReturnedRow struct {
+	ClosureCaptureReturnedAlpha string
+}
+
+type closureCaptureNestedRow struct {
+	ClosureCaptureNestedAlpha string
+}
+
+type closureCaptureMethodRow struct {
+	ClosureCaptureMethodAlpha string
+}
+
+type closureCaptureInterfaceRow struct {
+	ClosureCaptureInterfaceAlpha string
+}
+
+func (closureCaptureInterfaceRow) captureMarker() {}
+
+type closureCaptureInterface interface{ captureMarker() }
+
+type closureCaptureExplicitRow struct {
+	ClosureCaptureExplicitAlpha string
+}
+
+func captureAnonAny(v any) {
+	func() { reportField("closure capture anon", v, "ClosureCaptureAnonAlpha") }()
+}
+
+func captureCopiedAny(v any) {
+	w := v
+	func() { reportField("closure capture copied", w, "ClosureCaptureCopiedAlpha") }()
+}
+
+func captureNamedAny(v any) {
+	func() { reportField("closure capture named", v, "ClosureCaptureNamedAlpha") }()
+}
+
+func captureReturnedAny(v any) func() {
+	return func() { reportField("closure capture returned", v, "ClosureCaptureReturnedAlpha") }
+}
+
+func captureNestedAny(v any) {
+	func() {
+		func() { reportField("closure capture nested", v, "ClosureCaptureNestedAlpha") }()
+	}()
+}
+
+type closureCaptureMethodHolder struct{}
+
+func (closureCaptureMethodHolder) capture(v any) {
+	func() { reportField("closure capture method", v, "ClosureCaptureMethodAlpha") }()
+}
+
+func captureNamedInterfaceAny(v closureCaptureInterface) {
+	func() { reportField("closure capture named iface", v, "ClosureCaptureInterfaceAlpha") }()
+}
+
+func captureExplicitAny(v any) {
+	func(w any) { reportField("closure capture explicit", w, "ClosureCaptureExplicitAlpha") }(v)
+}
+
+func checkClosureCaptureAny() {
+	captureAnonAny(&struct{ ClosureCaptureAnonAlpha string }{ClosureCaptureAnonAlpha: "a"})
+	captureCopiedAny(&closureCaptureCopiedRow{ClosureCaptureCopiedAlpha: "b"})
+	captureNamedAny(&closureCaptureNamedRow{ClosureCaptureNamedAlpha: "c"})
+	captureReturnedAny(&closureCaptureReturnedRow{ClosureCaptureReturnedAlpha: "d"})()
+	captureNestedAny(&closureCaptureNestedRow{ClosureCaptureNestedAlpha: "e"})
+	closureCaptureMethodHolder{}.capture(&closureCaptureMethodRow{ClosureCaptureMethodAlpha: "f"})
+	captureNamedInterfaceAny(&closureCaptureInterfaceRow{ClosureCaptureInterfaceAlpha: "g"})
+	captureExplicitAny(&closureCaptureExplicitRow{ClosureCaptureExplicitAlpha: "h"})
+}
+
+// A closure which assigns a captured local variable writes into a heap cell
+// through its FreeVar, so the store is not a referrer of the enclosing
+// function's allocation and the concrete type behind the interface stays
+// unrecorded. Each route uses its own type and field name, because reflection
+// records a field by the identity of its struct.
+type closureLocal01 struct{ ClosureLocal01Field string }
+type closureLocal02 struct{ ClosureLocal02Field string }
+type closureLocal03 struct{ ClosureLocal03Field string }
+type closureLocal04 struct{ ClosureLocal04Field string }
+type closureLocal05 struct{ ClosureLocal05Field string }
+type closureLocal06 struct{ ClosureLocal06Field string }
+type closureLocal07 struct{ ClosureLocal07Field string }
+type closureLocal08 struct{ ClosureLocal08Field string }
+type closureLocal10 struct{ ClosureLocal10Field string }
+type closureLocal11 struct{ ClosureLocal11Field string }
+type closureLocal12 struct{ ClosureLocal12Field string }
+type closureLocal13 struct{ ClosureLocal13Field string }
+type closureLocal14 struct{ ClosureLocal14Field string }
+type closureLocal17 struct{ ClosureLocal17Field string }
+
+func closureLocalReport(label string, value any, name string) {
+	out, err := json.Marshal(value)
+	_, ok := reflect.TypeOf(value).FieldByName(name)
+	fmt.Printf("closure local %s: %s %v %v\n", label, out, err, ok)
+}
+
+func closureLocalAssign() {
+	var v any
+	func() { v = closureLocal01{ClosureLocal01Field: "a"} }()
+	closureLocalReport("assign", v, "ClosureLocal01Field")
+}
+
+func closureLocalStored() {
+	var v any
+	fn := func() { v = closureLocal02{ClosureLocal02Field: "b"} }
+	fn()
+	closureLocalReport("stored", v, "ClosureLocal02Field")
+}
+
+func closureLocalInner() {
+	var v any
+	func() {
+		v = closureLocal03{ClosureLocal03Field: "c"}
+		closureLocalReport("inner", v, "ClosureLocal03Field")
+	}()
+	_ = v
+}
+
+func closureLocalDefer() {
+	var v any
+	func() {
+		defer func() { closureLocalReport("defer", v, "ClosureLocal04Field") }()
+		defer func() { v = closureLocal04{ClosureLocal04Field: "d"} }()
+	}()
+}
+
+func closureLocalResult() (v any) {
+	defer func() { v = closureLocal05{ClosureLocal05Field: "e"} }()
+	return
+}
+
+func closureLocalAppend() {
+	xs := []any{}
+	func() { xs = append(xs, closureLocal06{ClosureLocal06Field: "f"}) }()
+	closureLocalReport("append", xs[0], "ClosureLocal06Field")
+}
+
+func closureLocalIndex() {
+	xs := make([]any, 1)
+	func() { xs[0] = closureLocal07{ClosureLocal07Field: "g"} }()
+	closureLocalReport("index", xs[0], "ClosureLocal07Field")
+}
+
+func closureLocalMap() {
+	m := map[string]any{}
+	func() { m["k"] = closureLocal08{ClosureLocal08Field: "h"} }()
+	closureLocalReport("map", m["k"], "ClosureLocal08Field")
+}
+
+func closureLocalNested() {
+	var v any
+	func() {
+		func() { v = closureLocal10{ClosureLocal10Field: "i"} }()
+	}()
+	closureLocalReport("nested", v, "ClosureLocal10Field")
+}
+
+func closureLocalPair() {
+	var v any
+	set := func() { v = closureLocal11{ClosureLocal11Field: "j"} }
+	get := func() { closureLocalReport("pair", v, "ClosureLocal11Field") }
+	set()
+	get()
+}
+
+func closureLocalPointer() {
+	var v any
+	p := &v
+	func() { *p = closureLocal12{ClosureLocal12Field: "k"} }()
+	closureLocalReport("pointer", v, "ClosureLocal12Field")
+}
+
+func closureLocalReturned() func() {
+	var v any
+	return func() {
+		v = closureLocal13{ClosureLocal13Field: "l"}
+		closureLocalReport("returned", v, "ClosureLocal13Field")
+	}
+}
+
+func closureLocalGoroutine() {
+	var v any
+	done := make(chan struct{})
+	go func() {
+		v = closureLocal14{ClosureLocal14Field: "m"}
+		close(done)
+	}()
+	<-done
+	closureLocalReport("goroutine", v, "ClosureLocal14Field")
+}
+
+func closureLocalSink(args ...any) {
+	closureLocalReport("variadic", args[0], "ClosureLocal17Field")
+}
+
+func closureLocalVariadic() {
+	var args []any
+	func() { args = append(args, closureLocal17{ClosureLocal17Field: "n"}) }()
+	closureLocalSink(args...)
+}
+
+// A concrete value passed through a function literal or callback parameter and
+// stored into a container the caller reflects on later is not stored by the
+// literal itself, so the parameter's call site must be recorded rather than a
+// concrete value in the closure body.
+type closureParamSliceRow struct {
+	ClosureParamSliceAlpha string
+}
+
+type closureParamIndexRow struct {
+	ClosureParamIndexAlpha string
+}
+
+type closureParamMapRow struct {
+	ClosureParamMapAlpha string
+}
+
+type closureParamAnyRow struct {
+	ClosureParamAnyAlpha string
+}
+
+type closureParamArrayRow struct {
+	ClosureParamArrayAlpha string
+}
+
+type closureParamCallbackRow struct {
+	ClosureParamCallbackAlpha string
+}
+
+func invokeClosureParamCallback(fn func(any, int)) {
+	fn(closureParamCallbackRow{ClosureParamCallbackAlpha: "f"}, 1)
+}
+
+func checkClosureParamStores() {
+	var xs []any
+	storeSlice := func(v any) { xs = append(xs, v) }
+	storeSlice(closureParamSliceRow{ClosureParamSliceAlpha: "a"})
+	closureLocalReport("param slice", xs[0], "ClosureParamSliceAlpha")
+
+	index := make([]any, 1)
+	storeIndex := func(v any) { index[0] = v }
+	storeIndex(closureParamIndexRow{ClosureParamIndexAlpha: "b"})
+	closureLocalReport("param index", index[0], "ClosureParamIndexAlpha")
+
+	m := map[string]any{}
+	storeMap := func(v any) { m["k"] = v }
+	storeMap(closureParamMapRow{ClosureParamMapAlpha: "c"})
+	closureLocalReport("param map", m["k"], "ClosureParamMapAlpha")
+
+	var local any
+	storeAny := func(v any) { local = v }
+	storeAny(closureParamAnyRow{ClosureParamAnyAlpha: "d"})
+	closureLocalReport("param any", local, "ClosureParamAnyAlpha")
+
+	var arr [1]any
+	storeArray := func(v any) { arr[0] = v }
+	storeArray(closureParamArrayRow{ClosureParamArrayAlpha: "e"})
+	closureLocalReport("param array", arr[0], "ClosureParamArrayAlpha")
+
+	var callback []any
+	invokeClosureParamCallback(func(v any, _ int) { callback = append(callback, v) })
+	closureLocalReport("param callback", callback[0], "ClosureParamCallbackAlpha")
+}
+
+func checkClosureLocalAssign() {
+	closureLocalAssign()
+	closureLocalStored()
+	closureLocalInner()
+	closureLocalDefer()
+	closureLocalReport("result", closureLocalResult(), "ClosureLocal05Field")
+	closureLocalAppend()
+	closureLocalIndex()
+	closureLocalMap()
+	closureLocalNested()
+	closureLocalPair()
+	closureLocalPointer()
+	closureLocalReturned()()
+	closureLocalGoroutine()
+	closureLocalVariadic()
+}
+
+// A comma-ok map lookup, a comma-ok channel receive, a select receive and a
+// range over a channel all deliver their value as the selected result of a
+// tuple, and an interface type assertion keeps only the interface's static
+// type, so the concrete type behind either is not visible at the reflecting
+// call. Each route has its own row shape, because identical struct types hash
+// their field names identically.
+type mapCommaRow struct {
+	MapCommaAlpha string
+	MapCommaBeta  int
+}
+
+type mapCommaGlobalRow struct {
+	MapCommaGlobalAlpha string
+	MapCommaGlobalBeta  int
+}
+
+type mapCommaFieldRow struct {
+	MapCommaFieldAlpha string
+	MapCommaFieldBeta  int
+}
+
+type mapCommaParamRow struct {
+	MapCommaParamAlpha string
+	MapCommaParamBeta  int
+}
+
+type chanCommaRow struct {
+	ChanCommaAlpha string
+	ChanCommaBeta  int
+}
+
+type chanCommaParamRow struct {
+	ChanCommaParamAlpha string
+	ChanCommaParamBeta  int
+}
+
+type chanCommaFieldRow struct {
+	ChanCommaFieldAlpha string
+	ChanCommaFieldBeta  int
+}
+
+type selectAnyRow struct {
+	SelectAnyAlpha string
+	SelectAnyBeta  int
+}
+
+type selectCommaAnyRow struct {
+	SelectCommaAnyAlpha string
+	SelectCommaAnyBeta  int
+}
+
+type selectSendRecvRow struct {
+	SelectSendRecvAlpha string
+	SelectSendRecvBeta  int
+}
+
+type rangeChanRow struct {
+	RangeChanAlpha string
+	RangeChanBeta  int
+}
+
+type assertPlainRow struct {
+	AssertPlainAlpha string
+	AssertPlainBeta  int
+}
+
+func (assertPlainRow) CommaMarker() {}
+
+type assertCommaRow struct {
+	AssertCommaAlpha string
+	AssertCommaBeta  int
+}
+
+func (assertCommaRow) CommaMarker() {}
+
+type assertSwitchRow struct {
+	AssertSwitchAlpha string
+	AssertSwitchBeta  int
+}
+
+func (assertSwitchRow) CommaMarker() {}
+
+type assertConcreteRow struct {
+	AssertConcreteAlpha string
+	AssertConcreteBeta  int
+}
+
+type assertConcreteCommaRow struct {
+	AssertConcreteCommaAlpha string
+	AssertConcreteCommaBeta  int
+}
+
+type mapCommaHolder struct{ m map[string]any }
+type chanCommaHolder struct{ ch chan any }
+
+var globalMapComma = map[string]any{}
+
+func fillGlobalMapComma() {
+	globalMapComma["row"] = &mapCommaGlobalRow{MapCommaGlobalAlpha: "a", MapCommaGlobalBeta: 1}
+}
+
+func reportCommaField(label string, value any, ok bool, name string) {
+	out, err := json.Marshal(value)
+	field := reflect.ValueOf(value).Elem().FieldByName(name)
+	fmt.Printf("%s: ok=%v %s %v %v %q\n", label, ok, out, err, field.IsValid(), field.String())
+}
+
+func mapCommaParam(m map[string]any) {
+	value, ok := m["row"]
+	reportCommaField("map comma param any", value, ok, "MapCommaParamAlpha")
+}
+
+func chanCommaParam(c chan any) {
+	value, ok := <-c
+	reportCommaField("chan comma param any", value, ok, "ChanCommaParamAlpha")
+}
+
+func assertPlainAny(a any) {
+	value := a.(interface{ CommaMarker() })
+	reportField("assert plain any", value, "AssertPlainAlpha")
+}
+
+func assertCommaAny(a any) {
+	value, ok := a.(interface{ CommaMarker() })
+	reportCommaField("assert comma any", value, ok, "AssertCommaAlpha")
+}
+
+func assertSwitchAny(a any) {
+	switch value := a.(type) {
+	case interface{ CommaMarker() }:
+		reportField("assert switch any", value, "AssertSwitchAlpha")
+	default:
+		fmt.Println("assert switch any: unexpected type")
+	}
+}
+
+func assertConcreteAny(a any) {
+	value := a.(*assertConcreteRow)
+	reportField("assert concrete any", value, "AssertConcreteAlpha")
+}
+
+func assertConcreteCommaAny(a any) {
+	value, ok := a.(*assertConcreteCommaRow)
+	reportCommaField("assert concrete comma any", value, ok, "AssertConcreteCommaAlpha")
+}
+
+func checkCommaOkAny() {
+	local := map[string]any{"row": &mapCommaRow{MapCommaAlpha: "a", MapCommaBeta: 1}}
+	value, ok := local["row"]
+	reportCommaField("map comma any", value, ok, "MapCommaAlpha")
+
+	fillGlobalMapComma()
+	value, ok = globalMapComma["row"]
+	reportCommaField("map comma global any", value, ok, "MapCommaGlobalAlpha")
+
+	holder := &mapCommaHolder{m: map[string]any{"row": &mapCommaFieldRow{MapCommaFieldAlpha: "a", MapCommaFieldBeta: 1}}}
+	value, ok = holder.m["row"]
+	reportCommaField("map comma field any", value, ok, "MapCommaFieldAlpha")
+
+	mapCommaParam(map[string]any{"row": &mapCommaParamRow{MapCommaParamAlpha: "a", MapCommaParamBeta: 1}})
+
+	localChan := make(chan any, 1)
+	localChan <- &chanCommaRow{ChanCommaAlpha: "a", ChanCommaBeta: 1}
+	value, ok = <-localChan
+	reportCommaField("chan comma any", value, ok, "ChanCommaAlpha")
+
+	paramChan := make(chan any, 1)
+	paramChan <- &chanCommaParamRow{ChanCommaParamAlpha: "a", ChanCommaParamBeta: 1}
+	chanCommaParam(paramChan)
+
+	chanHolder := &chanCommaHolder{ch: make(chan any, 1)}
+	chanHolder.ch <- &chanCommaFieldRow{ChanCommaFieldAlpha: "a", ChanCommaFieldBeta: 1}
+	value, ok = <-chanHolder.ch
+	reportCommaField("chan comma field any", value, ok, "ChanCommaFieldAlpha")
+
+	other := make(chan any, 1)
+	selectChan := make(chan any, 1)
+	selectChan <- &selectAnyRow{SelectAnyAlpha: "a", SelectAnyBeta: 1}
+	select {
+	case value = <-selectChan:
+		reportField("select receive any", value, "SelectAnyAlpha")
+	case <-other:
+		fmt.Println("select receive any: unexpected other case")
+	}
+
+	selectCommaChan := make(chan any, 1)
+	selectCommaChan <- &selectCommaAnyRow{SelectCommaAnyAlpha: "a", SelectCommaAnyBeta: 1}
+	select {
+	case value, ok = <-selectCommaChan:
+		reportCommaField("select comma any", value, ok, "SelectCommaAnyAlpha")
+	case <-other:
+		fmt.Println("select comma any: unexpected other case")
+	}
+
+	// The send case is never ready, so the receive case delivers the value.
+	sendRecv := make(chan any)
+	selectSendRecvChan := make(chan any, 1)
+	selectSendRecvChan <- &selectSendRecvRow{SelectSendRecvAlpha: "a", SelectSendRecvBeta: 1}
+	select {
+	case sendRecv <- &selectAnyRow{}:
+		fmt.Println("select send/receive any: unexpected send case")
+	case value = <-selectSendRecvChan:
+		reportField("select send/receive any", value, "SelectSendRecvAlpha")
+	}
+
+	rangeChan := make(chan any, 1)
+	rangeChan <- &rangeChanRow{RangeChanAlpha: "a", RangeChanBeta: 1}
+	close(rangeChan)
+	for value := range rangeChan {
+		reportField("range chan any", value, "RangeChanAlpha")
+	}
+
+	assertPlainAny(&assertPlainRow{AssertPlainAlpha: "a", AssertPlainBeta: 1})
+	assertCommaAny(&assertCommaRow{AssertCommaAlpha: "a", AssertCommaBeta: 1})
+	assertSwitchAny(&assertSwitchRow{AssertSwitchAlpha: "a", AssertSwitchBeta: 1})
+	assertConcreteAny(&assertConcreteRow{AssertConcreteAlpha: "a", AssertConcreteBeta: 1})
+	assertConcreteCommaAny(&assertConcreteCommaRow{AssertConcreteCommaAlpha: "a", AssertConcreteCommaBeta: 1})
+}
+
+// A select send case stores its value in an *ssa.Select state rather than an
+// *ssa.Send, so the value's concrete type must be recorded from the state.
+// Each route has its own struct type, because identical shapes hash their
+// field names identically.
+type selectSendDefaultRow struct {
+	SelectSendDefaultAlpha string
+	SelectSendDefaultBeta  int
+}
+
+type selectSendClosureRow struct {
+	SelectSendClosureAlpha string
+	SelectSendClosureBeta  int
+}
+
+type selectSendParamRow struct {
+	SelectSendParamAlpha string
+	SelectSendParamBeta  int
+}
+
+type selectSendGlobalRow struct {
+	SelectSendGlobalAlpha string
+	SelectSendGlobalBeta  int
+}
+
+type selectSendNamedRow struct {
+	SelectSendNamedAlpha string
+	SelectSendNamedBeta  int
+}
+
+type selectSendNamedOrdRow struct {
+	SelectSendNamedOrdAlpha string
+	SelectSendNamedOrdBeta  int
+}
+
+type selectSendNamedChan chan any
+
+var selectSendGlobalChan = make(chan any, 1)
+
+func selectSendParam(c chan<- any, v any) {
+	select {
+	case c <- v:
+	default:
+	}
+}
+
+func checkSelectSendAny() {
+	local := make(chan any, 1)
+	select {
+	case local <- &selectSendDefaultRow{SelectSendDefaultAlpha: "a", SelectSendDefaultBeta: 1}:
+	default:
+	}
+	reportField("select send default any", <-local, "SelectSendDefaultAlpha")
+
+	closureChan := make(chan any, 1)
+	func() {
+		select {
+		case closureChan <- &selectSendClosureRow{SelectSendClosureAlpha: "b", SelectSendClosureBeta: 2}:
+		default:
+		}
+	}()
+	reportField("select send closure any", <-closureChan, "SelectSendClosureAlpha")
+
+	paramChan := make(chan any, 1)
+	selectSendParam(paramChan, &selectSendParamRow{SelectSendParamAlpha: "c", SelectSendParamBeta: 3})
+	reportField("select send param any", <-paramChan, "SelectSendParamAlpha")
+
+	select {
+	case selectSendGlobalChan <- &selectSendGlobalRow{SelectSendGlobalAlpha: "d", SelectSendGlobalBeta: 4}:
+	default:
+	}
+	reportField("select send global any", <-selectSendGlobalChan, "SelectSendGlobalAlpha")
+
+	named := make(selectSendNamedChan, 1)
+	select {
+	case named <- &selectSendNamedRow{SelectSendNamedAlpha: "e", SelectSendNamedBeta: 5}:
+	default:
+	}
+	reportField("select send named chan any", <-named, "SelectSendNamedAlpha")
+
+	namedOrd := make(selectSendNamedChan, 1)
+	namedOrd <- &selectSendNamedOrdRow{SelectSendNamedOrdAlpha: "f", SelectSendNamedOrdBeta: 6}
+	reportField("named chan any", <-namedOrd, "SelectSendNamedOrdAlpha")
+}
+
+// Concrete values that reach reflection only through callbacks. Each row has
+// its own field names, since hashWithStruct gives identical shapes the same
+// hashed field names.
+type callbackGenericRow struct {
+	CallbackGenericAlpha string
+	CallbackGenericBeta  int
+}
+
+type callbackSameSeqRow struct {
+	CallbackSameSeqAlpha string
+	CallbackSameSeqBeta  int
+}
+
+type callbackCrossArgRow struct {
+	CallbackCrossArgAlpha string
+	CallbackCrossArgBeta  int
+}
+
+type callbackCrossNamedRow struct {
+	CallbackCrossNamedAlpha string
+	CallbackCrossNamedBeta  int
+}
+
+type callbackForwardRow struct {
+	CallbackForwardAlpha string
+	CallbackForwardBeta  int
+}
+
+type callbackBoxRow struct {
+	CallbackBoxAlpha string
+	CallbackBoxBeta  int
+}
+
+type callbackFieldRow struct {
+	CallbackFieldAlpha string
+	CallbackFieldBeta  int
+}
+
+type callbackMapRow struct {
+	CallbackMapAlpha string
+	CallbackMapBeta  int
+}
+
+type callbackSliceRow struct {
+	CallbackSliceAlpha string
+	CallbackSliceBeta  int
+}
+
+func localCallbackSeq() iter.Seq[any] {
+	return func(yield func(any) bool) {
+		yield(callbackSameSeqRow{CallbackSameSeqAlpha: "same-seq", CallbackSameSeqBeta: 2})
+	}
+}
+
+func handleCrossNamedCallback(v any) {
+	reportCallbackField("callback cross named", v, "CallbackCrossNamedAlpha")
+}
+
+func reportCallbackField(label string, value any, name string) {
+	out, err := json.Marshal(value)
+	rv := reflect.ValueOf(value)
+	if rv.Kind() == reflect.Pointer {
+		rv = rv.Elem()
+	}
+	field := rv.FieldByName(name)
+	fmt.Printf("%s: %s %v %v %q\n", label, out, err, field.IsValid(), field.String())
+}
+
+func checkCallbacks() {
+	importedpkg.RunCallbackClosures()
+
+	importedpkg.InvokeGenericCallback[any](callbackGenericRow{CallbackGenericAlpha: "generic", CallbackGenericBeta: 1}, func(v any) {
+		reportCallbackField("callback generic", v, "CallbackGenericAlpha")
+	})
+	for v := range localCallbackSeq() {
+		reportCallbackField("callback same seq", v, "CallbackSameSeqAlpha")
+	}
+	importedpkg.InvokeCallback(callbackCrossArgRow{CallbackCrossArgAlpha: "closure", CallbackCrossArgBeta: 3}, func(v any) {
+		reportCallbackField("callback cross closure", v, "CallbackCrossArgAlpha")
+	})
+	importedpkg.InvokeCallback(callbackCrossNamedRow{CallbackCrossNamedAlpha: "named", CallbackCrossNamedBeta: 4}, handleCrossNamedCallback)
+	importedpkg.InvokeLocalCallback(func(v any) {
+		reportCallbackField("callback cross local", v, "CallbackLocalAlpha")
+	})
+	for v := range importedpkg.CallbackSeqLocal() {
+		reportCallbackField("callback cross seq", v, "CallbackSeqAlpha")
+	}
+	importedpkg.ForwardCallback(func(v any) {
+		reportCallbackField("callback forward", v, "CallbackForwardAlpha")
+	})
+	importedpkg.InvokeBoxCallback(func(v any) {
+		reportCallbackField("callback box", v, "CallbackBoxOmega")
+	})
+	importedpkg.InvokeFieldCallback(importedpkg.CallbackFieldHolder{
+		Fn: func(v any) {
+			reportCallbackField("callback field", v, "CallbackFieldAlpha")
+		},
+	})
+	importedpkg.InvokeMapCallback(map[string]func(any){
+		"row": func(v any) {
+			reportCallbackField("callback map", v, "CallbackMapAlpha")
+		},
+	})
+	importedpkg.InvokeSliceCallback([]func(any){
+		func(v any) {
+			reportCallbackField("callback slice", v, "CallbackSliceAlpha")
+		},
+	})
+}
+
+-- fieldread.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+)
+
+// A field read from a non-addressable struct value is *ssa.Field rather than
+// *ssa.FieldAddr: a map element, a composite literal or a function result.
+// Each route has its own struct type, since reflection records a field by the
+// identity of its struct.
+type fieldReadMapRow struct {
+	FieldReadMapAlpha string
+	FieldReadMapBeta  int
+}
+
+type fieldReadMapHolder struct{ Any any }
+
+type fieldReadConvRow struct {
+	FieldReadConvAlpha string
+	FieldReadConvBeta  int
+}
+
+type fieldReadConvHolder struct{ Any any }
+
+type fieldReadRetRow struct {
+	FieldReadRetAlpha string
+	FieldReadRetBeta  int
+}
+
+type fieldReadRetHolder struct{ Any any }
+
+func fieldReadFromMap(m map[string]fieldReadMapHolder) {
+	fieldReadReport("field read map", m["k"].Any, "FieldReadMapAlpha")
+}
+
+func fieldReadReturning() fieldReadRetHolder {
+	return fieldReadRetHolder{Any: &fieldReadRetRow{FieldReadRetAlpha: "r", FieldReadRetBeta: 3}}
+}
+
+func fieldReadReport(label string, v any, name string) {
+	field := reflect.ValueOf(v).Elem().FieldByName(name)
+	out, _ := json.Marshal(v)
+	fmt.Printf("%s: %s %v %q\n", label, out, field.IsValid(), field.String())
+}
+
+func checkFieldReadAny() {
+	fieldReadFromMap(map[string]fieldReadMapHolder{
+		"k": {Any: &fieldReadMapRow{FieldReadMapAlpha: "m", FieldReadMapBeta: 1}},
+	})
+	fieldReadReport("field read conv", fieldReadConvHolder{Any: &fieldReadConvRow{FieldReadConvAlpha: "c", FieldReadConvBeta: 2}}.Any, "FieldReadConvAlpha")
+	fieldReadReport("field read ret", fieldReadReturning().Any, "FieldReadRetAlpha")
+}
+
 -- importedpkg/imported.go --
 package importedpkg
 
 import (
+	"encoding/json"
 	"fmt"
+	"iter"
 	"reflect"
 
 	"test/main/importedpkg/indirect"
@@ -1817,6 +2724,132 @@ type PanicOwnType struct {
 func PanicWithOwnType() {
 	panic(PanicOwnType{DepPanicAlpha: "dep"})
 }
+
+// Callback helpers for values which are reflected by a caller-supplied
+// function. The same-package closure routes stay here, where no named
+// func(any) callback masks their reflected parameter positions.
+type callbackSameClosureRow struct {
+	CallbackSameClosureAlpha string
+	CallbackSameClosureBeta  int
+}
+
+func invokeCallbackClosure(fn func(any)) {
+	fn(callbackSameClosureRow{CallbackSameClosureAlpha: "same", CallbackSameClosureBeta: 1})
+}
+
+type callbackDeferRow struct {
+	CallbackDeferAlpha string
+	CallbackDeferBeta  int
+}
+
+func invokeCallbackDefer(fn func(any)) {
+	defer fn(callbackDeferRow{CallbackDeferAlpha: "defer", CallbackDeferBeta: 2})
+}
+
+func reportCallback(label string, value any, name string) {
+	out, err := json.Marshal(value)
+	rv := reflect.ValueOf(value)
+	if rv.Kind() == reflect.Pointer {
+		rv = rv.Elem()
+	}
+	field := rv.FieldByName(name)
+	fmt.Printf("%s: %s %v %v %q\n", label, out, err, field.IsValid(), field.String())
+}
+
+func RunCallbackClosures() {
+	invokeCallbackClosure(func(v any) {
+		reportCallback("callback same closure", v, "CallbackSameClosureAlpha")
+	})
+	invokeCallbackDefer(func(v any) {
+		reportCallback("callback defer", v, "CallbackDeferAlpha")
+	})
+}
+
+func InvokeCallback(v any, fn func(any)) {
+	fn(v)
+}
+
+func InvokeGenericCallback[T any](v T, fn func(T)) {
+	fn(v)
+}
+
+type callbackLocalRow struct {
+	CallbackLocalAlpha string
+	CallbackLocalBeta  int
+}
+
+func InvokeLocalCallback(fn func(any)) {
+	fn(callbackLocalRow{CallbackLocalAlpha: "local", CallbackLocalBeta: 3})
+}
+
+type callbackForwardRow struct {
+	CallbackForwardAlpha string
+	CallbackForwardBeta  int
+}
+
+func ForwardCallback(fn func(any)) {
+	InvokeCallback(callbackForwardRow{CallbackForwardAlpha: "forward", CallbackForwardBeta: 5}, fn)
+}
+
+type callbackBoxRow struct {
+	CallbackBoxAlpha string
+	CallbackBoxBeta  int
+}
+
+type callbackBox[T any] struct {
+	Item             T
+	CallbackBoxOmega string
+}
+
+func InvokeBoxCallback(fn func(any)) {
+	fn(callbackBox[callbackBoxRow]{
+		Item:             callbackBoxRow{CallbackBoxAlpha: "box", CallbackBoxBeta: 6},
+		CallbackBoxOmega: "omega",
+	})
+}
+
+type CallbackFieldRow struct {
+	CallbackFieldAlpha string
+	CallbackFieldBeta  int
+}
+
+type CallbackFieldHolder struct {
+	Fn func(any)
+}
+
+func InvokeFieldCallback(h CallbackFieldHolder) {
+	h.Fn(CallbackFieldRow{CallbackFieldAlpha: "field", CallbackFieldBeta: 7})
+}
+
+type callbackMapRow struct {
+	CallbackMapAlpha string
+	CallbackMapBeta  int
+}
+
+func InvokeMapCallback(m map[string]func(any)) {
+	m["row"](callbackMapRow{CallbackMapAlpha: "map", CallbackMapBeta: 8})
+}
+
+type callbackSliceRow struct {
+	CallbackSliceAlpha string
+	CallbackSliceBeta  int
+}
+
+func InvokeSliceCallback(fs []func(any)) {
+	fs[0](callbackSliceRow{CallbackSliceAlpha: "slice", CallbackSliceBeta: 9})
+}
+
+type callbackSeqRow struct {
+	CallbackSeqAlpha string
+	CallbackSeqBeta  int
+}
+
+func CallbackSeqLocal() iter.Seq[any] {
+	return func(yield func(any) bool) {
+		yield(callbackSeqRow{CallbackSeqAlpha: "seq", CallbackSeqBeta: 4})
+	}
+}
+
 -- importedpkg2/imported2.go --
 package importedpkg2
 
@@ -1832,6 +2865,7 @@ type FieldByNameWrapper[T any] struct {
 	Value   T
 	Present bool
 }
+
 -- importedpkg/indirect/indirect.go --
 package indirect
 
@@ -1850,6 +2884,7 @@ type IndirectNamedWithoutReflect struct {
 
 	DuplicateFieldName int
 }
+
 -- methods/main.go --
 package main
 
@@ -1865,6 +2900,12 @@ type T struct{}
 func (T) Used() string   { return "used" }
 func (T) Unused() string { return "unused-method-marker" }
 
+type G struct{}
+
+func (G) GenericUsed() string   { return "generic-used" }
+func (G) GenericConst() string  { return "generic-const" }
+func (G) GenericUnused() string { return "generic-unused-marker" }
+
 func main() {
 	it := reflect.TypeOf((*interface{ Used() string })(nil)).Elem()
 	if m, ok := methodlookup.Find(it); !ok || m.Name != "Used" {
@@ -1875,7 +2916,18 @@ func main() {
 		panic("Used not found")
 	}
 	fmt.Println(m.Func.Call([]reflect.Value{reflect.ValueOf(T{})})[0].String())
+	for _, find := range []func(reflect.Type, G) (reflect.Method, bool){
+		methodlookup.FindGeneric[G],
+		methodlookup.FindGenericConst[G],
+	} {
+		m, ok := find(reflect.TypeOf(G{}), G{})
+		if !ok {
+			panic("generic method not found")
+		}
+		fmt.Println(m.Func.Call([]reflect.Value{reflect.ValueOf(G{})})[0].String())
+	}
 }
+
 -- methodlookup/lookup.go --
 package methodlookup
 
@@ -1883,6 +2935,15 @@ import "reflect"
 
 //go:noinline
 func Find(t reflect.Type) (reflect.Method, bool) { return t.MethodByName("Used") }
+
+func FindGeneric[X any](t reflect.Type, _ X) (reflect.Method, bool) {
+	return t.MethodByName("GenericUsed")
+}
+
+func FindGenericConst[X any](t reflect.Type, _ X) (reflect.Method, bool) {
+	const methodName = "GenericConst"
+	return t.MethodByName(methodName)
+}
 
 -- typelinks.go --
 package main
@@ -1980,14 +3041,20 @@ type panicCarriedValue struct {
 	PanicCarriedBeta  int
 }
 
+func reportCarried(label, fieldName string, withJSON bool) {
+	value := recover()
+	typ := reflect.TypeOf(value)
+	_, found := typ.FieldByName(fieldName)
+	if !withJSON {
+		fmt.Printf("%s: %s %s %v\n", label, typ.Name(), typ.Field(0).Name, found)
+		return
+	}
+	out, err := json.Marshal(value)
+	fmt.Printf("%s: %s %s %v %s %v\n", label, typ.Name(), typ.Field(0).Name, found, out, err)
+}
+
 func recoverPanicCarried() {
-	defer func() {
-		value := recover()
-		typ := reflect.TypeOf(value)
-		_, found := typ.FieldByName("PanicCarriedAlpha")
-		out, err := json.Marshal(value)
-		fmt.Printf("panic carried: %s %s %v %s %v\n", typ.Name(), typ.Field(0).Name, found, out, err)
-	}()
+	defer reportCarried("panic carried", "PanicCarriedAlpha", true)
 	panic(panicCarriedValue{PanicCarriedAlpha: "a", PanicCarriedBeta: 4})
 }
 
@@ -2002,12 +3069,7 @@ func panicGeneric[T any](value T) {
 }
 
 func recoverGenericPanic() {
-	defer func() {
-		value := recover()
-		typ := reflect.TypeOf(value)
-		_, found := typ.FieldByName("GenericPanicAlpha")
-		fmt.Printf("generic panic carried: %s %s %v\n", typ.Name(), typ.Field(0).Name, found)
-	}()
+	defer reportCarried("generic panic carried", "GenericPanicAlpha", false)
 	panicGeneric(panicGenericValue{GenericPanicAlpha: "g"})
 }
 
@@ -2022,25 +3084,14 @@ func panicInterface(value any) {
 }
 
 func recoverInterfacePanic() {
-	defer func() {
-		value := recover()
-		typ := reflect.TypeOf(value)
-		_, found := typ.FieldByName("InterfacePanicAlpha")
-		fmt.Printf("interface panic carried: %s %s %v\n", typ.Name(), typ.Field(0).Name, found)
-	}()
+	defer reportCarried("interface panic carried", "InterfacePanicAlpha", false)
 	panicInterface(panicInterfaceValue{InterfacePanicAlpha: "i"})
 }
 
 // The same route must work when the panicking package is the one that declares
 // the type, so the recording cannot live in the recovering package.
 func recoverDependencyPanic() {
-	defer func() {
-		value := recover()
-		typ := reflect.TypeOf(value)
-		_, found := typ.FieldByName("DepPanicAlpha")
-		out, err := json.Marshal(value)
-		fmt.Printf("dependency panic carried: %s %s %v %s %v\n", typ.Name(), typ.Field(0).Name, found, out, err)
-	}()
+	defer reportCarried("dependency panic carried", "DepPanicAlpha", true)
 	importedpkg.PanicWithOwnType()
 }
 
@@ -2067,6 +3118,7 @@ func checkReflectedRecover() {
 	recoverInterfacePanic()
 	recoverDependencyPanic()
 }
+
 -- ormapi/ormapi.go --
 package ormapi
 
@@ -2088,6 +3140,7 @@ type Inspector interface {
 type Merger interface{ Merge(any, any) }
 
 func Inspect(i Inspector, a, unusedA, unusedB, b any) { i.First(a, unusedA); i.Second(unusedB, b) }
+
 -- migrate/migrate.go --
 package migrate
 
@@ -2138,6 +3191,7 @@ func parseModels(models ...any) error {
 }
 
 func reorder(models []any) []any { return models }
+
 -- migrateother/migrate.go --
 package migrateother
 
@@ -2151,6 +3205,7 @@ type Inspector struct{}
 func (Inspector) Merge(a, b any) { _ = reflect.TypeOf(b) }
 
 var _ ormapi.Merger = Inspector{}
+
 -- migratefirst/migrate.go --
 package migratefirst
 
@@ -2164,6 +3219,7 @@ type Inspector struct{}
 func (Inspector) Merge(a, b any) { _ = reflect.TypeOf(a) }
 
 var _ ormapi.Merger = Inspector{}
+
 -- recursive_generic.go --
 package main
 
@@ -2176,8 +3232,15 @@ func (RecursiveGenericReflect[T]) RecurField[E any](fn func(*T) *E) *RecursiveGe
 }
 
 type RecursiveGenericArg struct{ RecursiveGenericArgName string }
+
 -- foreignstore/foreign.go --
 package foreignstore
+
+import (
+	"sync"
+	"sync/atomic"
+	"unsafe"
+)
 
 // Box is this package's own struct type. Its Value field carries an interface
 // value, so the concrete type behind it is only known at the caller which
@@ -2221,13 +3284,920 @@ var Holder HolderBox
 // SetHolder stores the value in the package-level struct.
 func SetHolder(v any) { Holder.Value = v }
 
--- foreign_store.go --
+// SendChan sends the value through an interface-typed channel parameter.
+func SendChan(ch chan any, v any) { ch <- v }
+
+// SendSelectChan sends the value through a select send case.
+func SendSelectChan(ch chan any, v any) {
+	select {
+	case ch <- v:
+	default:
+	}
+}
+
+// SendChanOnly sends the value through a send-only channel parameter.
+func SendChanOnly(ch chan<- any, v any) { ch <- v }
+
+// SendChanPtr sends the value through a channel reached from a pointer.
+func SendChanPtr(ch *chan any, v any) { *ch <- v }
+
+// ChanCarrier holds an interface channel its SendChan method sends through.
+type ChanCarrier struct{ Ch chan any }
+
+func (c ChanCarrier) SendChan(v any) { c.Ch <- v }
+
+// ChanBox holds an interface channel its SendChanBox function sends through.
+type ChanBox struct{ Ch chan any }
+
+func SendChanBox(b *ChanBox, v any) { b.Ch <- v }
+
+// RelayChan forwards a received interface value into another channel.
+func RelayChan(in, out chan any) { out <- <-in }
+
+// GlobalChan is a package-level interface channel filled by SendGlobal.
+var GlobalChan = make(chan any, 1)
+
+// SendGlobal sends the value through the package-level channel.
+func SendGlobal(v any) { GlobalChan <- v }
+
+// SendMap sends the value through a channel stored in a map parameter.
+func SendMap(m map[string]chan any, v any) { m["k"] <- v }
+
+// SendSlice sends the value through a channel stored in a slice parameter.
+func SendSlice(s []chan any, v any) { s[0] <- v }
+
+// WrapSend forwards the value to SendChan in this package.
+func WrapSend(ch chan any, v any) { SendChan(ch, v) }
+
+// PtrCarrier holds an interface channel its SendPtr method sends through.
+type PtrCarrier struct{ Ch chan any }
+
+func (c *PtrCarrier) SendPtr(v any) { c.Ch <- v }
+
+// OwnSend is declared and boxed in this package before it crosses the channel.
+type OwnSend struct{ OwnSendAlpha string }
+
+// SendOwn sends a value this package declared through an interface channel.
+func SendOwn(ch chan any) { ch <- OwnSend{OwnSendAlpha: "own"} }
+
+// StoreCallerSlice writes the value into a slice the caller supplied.
+func StoreCallerSlice(s []any, v any) { s[0] = v }
+
+// Values this package declares and boxes itself before storing them into a
+// container the caller supplied. No call-site argument names the type, so the
+// container-store summary carries the recorded name pairs instead.
+type OwnValSlice struct{ OwnValSliceAlpha string }
+
+func FillOwnSlice(s []any) { s[0] = OwnValSlice{OwnValSliceAlpha: "s"} }
+
+type OwnValMap struct{ OwnValMapAlpha string }
+
+func FillOwnMap(m map[string]any) { m["k"] = OwnValMap{OwnValMapAlpha: "m"} }
+
+type OwnValArrayPtr struct{ OwnValArrayPtrAlpha string }
+
+func FillOwnArrayPtr(a *[1]any) { a[0] = OwnValArrayPtr{OwnValArrayPtrAlpha: "a"} }
+
+type OwnValPtrAny struct{ OwnValPtrAnyAlpha string }
+
+func FillOwnPtrAny(p *any) { *p = OwnValPtrAny{OwnValPtrAnyAlpha: "p"} }
+
+type OwnValSyncMap struct{ OwnValSyncMapAlpha string }
+
+func FillOwnSyncMap(m *sync.Map) { m.Store("k", OwnValSyncMap{OwnValSyncMapAlpha: "y"}) }
+
+type OwnValAtomic struct{ OwnValAtomicAlpha string }
+
+func FillOwnAtomic(v *atomic.Value) { v.Store(OwnValAtomic{OwnValAtomicAlpha: "v"}) }
+
+type OwnValSwap struct{ OwnValSwapAlpha string }
+
+func FillOwnSwap(p *sync.Map) { p.Swap("key", OwnValSwap{OwnValSwapAlpha: "o"}) }
+
+type OwnValHolder struct{ OwnValHolderAlpha string }
+
+type OwnHolder struct{ Val any }
+
+func (h *OwnHolder) SetOwn() { h.Val = OwnValHolder{OwnValHolderAlpha: "h"} }
+
+type OwnValNested struct{ OwnValNestedAlpha string }
+
+type OwnItems struct{ Items []any }
+
+func (h *OwnItems) SetOwn() { h.Items[0] = OwnValNested{OwnValNestedAlpha: "n"} }
+
+type OwnValWrap struct{ OwnValWrapAlpha string }
+
+func fillOwnWrap(s []any) { s[0] = OwnValWrap{OwnValWrapAlpha: "w"} }
+
+// FillOwnWrap forwards its container to a helper in this package.
+func FillOwnWrap(s []any) { fillOwnWrap(s) }
+
+type OwnValMixed struct {
+	OwnValMixedAlpha string
+	OwnValMixedValue any
+}
+
+// FillOwnMixed stores a value it constructs itself which also carries a
+// caller-supplied parameter.
+func FillOwnMixed(s []any, v any) {
+	s[0] = OwnValMixed{OwnValMixedAlpha: "x", OwnValMixedValue: v}
+}
+
+// StoreCallerMap writes the value into a map the caller supplied.
+func StoreCallerMap(m map[string]any, v any) { m["k"] = v }
+
+// StoreCallerArrayPtr writes the value into an array the caller supplied.
+func StoreCallerArrayPtr(a *[1]any, v any) { a[0] = v }
+
+// CallerSyncMapPut stores the value into a sync.Map the caller supplied.
+func CallerSyncMapPut(m *sync.Map, v any) { m.Store("k", v) }
+
+// CallerAtomicValuePut stores the value into an atomic.Value the caller supplied.
+func CallerAtomicValuePut(a *atomic.Value, v any) { a.Store(v) }
+
+// CallerAtomicPointerStore stores the value into an atomic.Pointer the caller supplied.
+func CallerAtomicPointerStore(p *atomic.Pointer[any], v any) { p.Store(&v) }
+
+// CallerAtomicPointerSwap replaces the value in an atomic.Pointer the caller supplied.
+func CallerAtomicPointerSwap(p *atomic.Pointer[any], v any) { p.Swap(&v) }
+
+// CallerAtomicPointerCompareAndSwap replaces the nil value in an atomic.Pointer the caller supplied.
+func CallerAtomicPointerCompareAndSwap(p *atomic.Pointer[any], v any) { p.CompareAndSwap(nil, &v) }
+
+// StoreCallerGenericSlice writes a type-parameter value into a caller's slice.
+func StoreCallerGenericSlice[T any](s []any, v T) { s[0] = v }
+
+// CallerSetter is implemented in the caller's package, which stores the passed
+// value into a field the caller then reflects on. The second parameter gives
+// the signature a shape no other reflected function in this package has.
+type CallerSetter interface{ SetCallerIface(any, [3]int) }
+
+func FillCallerSetter(s CallerSetter, v any) { s.SetCallerIface(v, [3]int{1, 2, 3}) }
+
+// CallerSliceSetter is implemented in the caller's package, which stores the
+// passed value into a slice parameter the caller then reflects on.
+type CallerSliceSetter interface{ PutCallerSlice([]any, any) }
+
+func FillCallerSliceSetter(s CallerSliceSetter, dst []any, v any) { s.PutCallerSlice(dst, v) }
+
+// WrapCallerSlice forwards its arguments to StoreCallerSlice in this package.
+func WrapCallerSlice(s []any, v any) { StoreCallerSlice(s, v) }
+
+// CallerHolder stores the value into a slice field of a caller-supplied struct.
+type CallerHolder struct{ Items []any }
+
+func (h *CallerHolder) Add(v any) { h.Items[0] = v }
+
+// FirstArrayElement returns the first element of an array parameter.
+func FirstArrayElement(a [1]any) any { return a[0] }
+
+// RangeFirstArray returns the first element of an array parameter through a
+// range over the array value.
+func RangeFirstArray(a [1]any) any {
+	for _, v := range a {
+		return v
+	}
+	return nil
+}
+
+// FirstSliceElement returns the first element of a slice parameter.
+func FirstSliceElement(s []any) any { return s[0] }
+
+// RangeFirstSlice returns the first element of a slice parameter through a
+// range over the slice.
+func RangeFirstSlice(s []any) any {
+	for _, v := range s {
+		return v
+	}
+	return nil
+}
+
+// CopySlices copies the source slice into the caller's destination slice.
+func CopySlices(dst, src []any) { copy(dst, src) }
+
+// CopyRangeMap copies the source map into the caller's destination map
+// through a range over the source parameter.
+func CopyRangeMap(dst, src map[string]any) {
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+// CopyThrough forwards its arguments to CopySlices in this package.
+func CopyThrough(dst, src []any) { CopySlices(dst, src) }
+
+// CopyValue boxes the value into the caller's destination slice.
+func CopyValue(dst []any, v any) { copy(dst, []any{v}) }
+
+// CopyOwnPayload is declared and boxed in this package before it crosses
+// through copy into the caller's slice.
+type CopyOwnPayload struct {
+	CopyOwnAlpha string
+	CopyOwnBeta  int
+}
+
+// CopyOwn boxes a value this package declared into the caller's slice.
+func CopyOwn(dst []any) {
+	copy(dst, []any{CopyOwnPayload{CopyOwnAlpha: "r", CopyOwnBeta: 18}})
+}
+
+// CopyArrayPtr copies the source slice into the caller's array.
+func CopyArrayPtr(a *[1]any, src []any) { copy(a[:], src) }
+
+// StoreCallerUnsafe writes the value into an interface slot through an
+// unsafe.Pointer the caller supplied.
+func StoreCallerUnsafe(p unsafe.Pointer, v any) { *(*any)(p) = v }
+
+// StoreCallerUnsafeGeneric writes a type-parameter value through an
+// unsafe.Pointer the caller supplied.
+func StoreCallerUnsafeGeneric[T any](p unsafe.Pointer, v T) { *(*any)(p) = v }
+
+// StoreCallerUnsafeIndirect converts the caller's *any parameter with unsafe.
+func StoreCallerUnsafeIndirect(p *any, v any) { *(*any)(unsafe.Pointer(p)) = v }
+
+-- caller_container.go --
 package main
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"unsafe"
 
+	"test/main/foreignstore"
+)
+
+// The implementation stores the value into its own interface field, but the
+// helper that invokes its method lives in another package.
+type callerIfacePayload struct {
+	CallerIfaceAlpha string
+	CallerIfaceBeta  int
+}
+
+type callerIfaceHolder struct{ V any }
+
+func (h *callerIfaceHolder) SetCallerIface(v any, _ [3]int) { h.V = v }
+
+type callerIfaceSlicePayload struct {
+	CallerIfaceSliceAlpha string
+	CallerIfaceSliceBeta  int
+}
+
+type callerIfaceSliceHolder struct{}
+
+func (h *callerIfaceSliceHolder) PutCallerSlice(dst []any, v any) { dst[0] = v }
+
+// Each route uses its own struct type and field names, since a reflected
+// field is recorded by the identity of its struct type.
+type callerSlicePayload struct {
+	CallerSliceAlpha string
+	CallerSliceBeta  int
+}
+
+type callerCloneMapPayload struct {
+	CallerCloneMapAlpha string
+	CallerCloneMapBeta  int
+}
+
+type callerCloneNamedPayload struct {
+	CallerCloneNamedAlpha string
+	CallerCloneNamedBeta  int
+}
+
+type callerConcatPayload struct {
+	CallerConcatAlpha string
+	CallerConcatBeta  int
+}
+
+type callerConcatNamedPayload struct {
+	CallerConcatNamedAlpha string
+	CallerConcatNamedBeta  int
+}
+
+type callerMapsCopyPayload struct {
+	CallerMapsCopyAlpha string
+	CallerMapsCopyBeta  int
+}
+
+type callerMapsCopyGlobalPayload struct {
+	CallerMapsCopyGlobalAlpha string
+	CallerMapsCopyGlobalBeta  int
+}
+
+type callerMapsCopyNamedPayload struct {
+	CallerMapsCopyNamedAlpha string
+	CallerMapsCopyNamedBeta  int
+}
+
+type callerMapsCopyKeyPayload struct {
+	CallerMapsCopyKeyAlpha string
+	CallerMapsCopyKeyBeta  int
+}
+
+type callerMapsCopyKeyValuePayload struct {
+	CallerMapsCopyKeyValueAlpha string
+	CallerMapsCopyKeyValueBeta  int
+}
+
+type callerMapsCopyHelperPayload struct {
+	CallerMapsCopyHelperAlpha string
+	CallerMapsCopyHelperBeta  int
+}
+
+type callerRangedMapPayload struct {
+	CallerRangedMapAlpha string
+	CallerRangedMapBeta  int
+}
+
+type callerGenericCopyPayload struct {
+	CallerGenericCopyAlpha string
+	CallerGenericCopyBeta  int
+}
+
+type callerForeignRangePayload struct {
+	CallerForeignRangeAlpha string
+	CallerForeignRangeBeta  int
+}
+
+type callerSliceInsertNamedPayload struct {
+	CallerSliceInsertNamedAlpha string
+	CallerSliceInsertNamedBeta  int
+}
+
+type callerSliceReplaceNamedPayload struct {
+	CallerSliceReplaceNamedAlpha string
+	CallerSliceReplaceNamedBeta  int
+}
+
+type callerSliceInsertHelperPayload struct {
+	CallerSliceInsertHelperAlpha string
+	CallerSliceInsertHelperBeta  int
+}
+
+type callerMapPayload struct {
+	CallerMapAlpha string
+	CallerMapBeta  int
+}
+
+type callerArrayPtrPayload struct {
+	CallerArrayPtrAlpha string
+	CallerArrayPtrBeta  int
+}
+
+type callerSyncMapPayload struct {
+	CallerSyncMapAlpha string
+	CallerSyncMapBeta  int
+}
+
+type callerAtomicValuePayload struct {
+	CallerAtomicValueAlpha string
+	CallerAtomicValueBeta  int
+}
+
+type callerAtomicPointerStorePayload struct {
+	CallerAtomicPointerStoreAlpha string
+	CallerAtomicPointerStoreBeta  int
+}
+
+type callerAtomicPointerSwapPayload struct {
+	CallerAtomicPointerSwapAlpha string
+	CallerAtomicPointerSwapBeta  int
+}
+
+type callerAtomicPointerCompareAndSwapPayload struct {
+	CallerAtomicPointerCASAlpha string
+	CallerAtomicPointerCASBeta  int
+}
+
+type callerGenericSlicePayload struct {
+	CallerGenericSliceAlpha string
+	CallerGenericSliceBeta  int
+}
+
+type callerWrapPayload struct {
+	CallerWrapAlpha string
+	CallerWrapBeta  int
+}
+
+type callerMethodPayload struct {
+	CallerMethodAlpha string
+	CallerMethodBeta  int
+}
+
+type callerSliceSamePayload struct {
+	CallerSliceSameAlpha string
+	CallerSliceSameBeta  int
+}
+
+type callerMapSamePayload struct {
+	CallerMapSameAlpha string
+	CallerMapSameBeta  int
+}
+
+type callerUnsafeLocalPayload struct {
+	CallerUnsafeLocalAlpha string
+	CallerUnsafeLocalBeta  int
+}
+
+type callerUnsafeHelperPayload struct {
+	CallerUnsafeHelperAlpha string
+	CallerUnsafeHelperBeta  int
+}
+
+type callerUnsafeGenericPayload struct {
+	CallerUnsafeGenericAlpha string
+	CallerUnsafeGenericBeta  int
+}
+
+type callerUnsafeIndirectPayload struct {
+	CallerUnsafeIndirectAlpha string
+	CallerUnsafeIndirectBeta  int
+}
+
+type callerUnsafeSlicePayload struct {
+	CallerUnsafeSliceAlpha string
+	CallerUnsafeSliceBeta  int
+}
+
+type callerUnsafeFieldPayload struct {
+	CallerUnsafeFieldAlpha string
+	CallerUnsafeFieldBeta  int
+}
+
+type callerUnsafeGlobalPayload struct {
+	CallerUnsafeGlobalAlpha string
+	CallerUnsafeGlobalBeta  int
+}
+
+var callerUnsafeGlobal any
+
+func storeCallerSliceSame(s []any, v any) { s[0] = v }
+func storeCallerMapSame(m map[string]any, v any) {
+	m["k"] = v
+}
+
+type callerAnySlice []any
+
+var callerCopyGlobalMap = map[string]any{}
+
+func copyCallerMap(dst, src map[string]any) { maps.Copy(dst, src) }
+
+func fillCallerMap(dst map[string]any, v any) {
+	copyCallerMap(dst, map[string]any{"k": v})
+}
+
+func copyCallerRange(dst, src map[string]any) {
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+func copyCallerGeneric[K comparable, V any](dst, src map[K]V) {
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+func insertCallerNamed(s callerAnySlice, v any) callerAnySlice {
+	return slices.Insert[callerAnySlice, any](s, 0, v)
+}
+
+func insertCallerDiscard(s []any, v any) {
+	out := slices.Insert(s, 0, v)
+	_ = out
+}
+
+func reportTypeField(kind, route string, value any, field string) {
+	t := reflect.TypeOf(value)
+	f, ok := t.FieldByName(field)
+	fmt.Printf("%s %s: type=%s field=%s ok=%v\n", kind, route, t.Name(), f.Name, ok)
+}
+
+func checkCallerContainers() {
+	slice := make([]any, 1)
+	foreignstore.StoreCallerSlice(slice, callerSlicePayload{CallerSliceAlpha: "a", CallerSliceBeta: 1})
+	reportTypeField("caller container", "slice", slice[0], "CallerSliceAlpha")
+
+	mapCopied := map[string]any{}
+	maps.Copy(mapCopied, map[string]any{"k": callerMapsCopyPayload{CallerMapsCopyAlpha: "l", CallerMapsCopyBeta: 12}})
+	reportTypeField("caller container", "maps copy", mapCopied["k"], "CallerMapsCopyAlpha")
+
+	maps.Copy(callerCopyGlobalMap, map[string]any{"k": callerMapsCopyGlobalPayload{CallerMapsCopyGlobalAlpha: "m", CallerMapsCopyGlobalBeta: 13}})
+	reportTypeField("caller container", "maps copy global", callerCopyGlobalMap["k"], "CallerMapsCopyGlobalAlpha")
+
+	type callerNamedMap map[string]any
+	namedCopied := callerNamedMap{}
+	maps.Copy[callerNamedMap, map[string]any](namedCopied, map[string]any{"k": callerMapsCopyNamedPayload{CallerMapsCopyNamedAlpha: "n", CallerMapsCopyNamedBeta: 14}})
+	reportTypeField("caller container", "maps copy named", namedCopied["k"], "CallerMapsCopyNamedAlpha")
+
+	keyCopied := map[any]any{}
+	maps.Copy(keyCopied, map[any]any{
+		callerMapsCopyKeyPayload{CallerMapsCopyKeyAlpha: "o", CallerMapsCopyKeyBeta: 15}: callerMapsCopyKeyValuePayload{CallerMapsCopyKeyValueAlpha: "p", CallerMapsCopyKeyValueBeta: 16},
+	})
+	for k, v := range keyCopied {
+		reportTypeField("caller container", "maps copy key", k, "CallerMapsCopyKeyAlpha")
+		reportTypeField("caller container", "maps copy value", v, "CallerMapsCopyKeyValueAlpha")
+	}
+
+	helperCopied := map[string]any{}
+	fillCallerMap(helperCopied, callerMapsCopyHelperPayload{CallerMapsCopyHelperAlpha: "q", CallerMapsCopyHelperBeta: 17})
+	reportTypeField("caller container", "maps copy helper", helperCopied["k"], "CallerMapsCopyHelperAlpha")
+
+	rangedCopied := map[string]any{}
+	copyCallerRange(rangedCopied, map[string]any{"k": callerRangedMapPayload{CallerRangedMapAlpha: "r", CallerRangedMapBeta: 18}})
+	reportTypeField("caller container", "ranged map", rangedCopied["k"], "CallerRangedMapAlpha")
+
+	genericCopied := map[string]any{}
+	copyCallerGeneric(genericCopied, map[string]any{"k": callerGenericCopyPayload{CallerGenericCopyAlpha: "w", CallerGenericCopyBeta: 23}})
+	reportTypeField("caller container", "generic ranged map", genericCopied["k"], "CallerGenericCopyAlpha")
+
+	foreignRangeCopied := map[string]any{}
+	foreignstore.CopyRangeMap(foreignRangeCopied, map[string]any{"k": callerForeignRangePayload{CallerForeignRangeAlpha: "s", CallerForeignRangeBeta: 19}})
+	reportTypeField("caller container", "foreign ranged map", foreignRangeCopied["k"], "CallerForeignRangeAlpha")
+
+	inserted := callerAnySlice{}
+	inserted = insertCallerNamed(inserted, callerSliceInsertNamedPayload{CallerSliceInsertNamedAlpha: "t", CallerSliceInsertNamedBeta: 20})
+	reportTypeField("caller container", "slices insert named", inserted[0], "CallerSliceInsertNamedAlpha")
+
+	replaced := callerAnySlice{nil}
+	replaced = slices.Replace[callerAnySlice, any](replaced, 0, 1, callerSliceReplaceNamedPayload{CallerSliceReplaceNamedAlpha: "u", CallerSliceReplaceNamedBeta: 21})
+	reportTypeField("caller container", "slices replace named", replaced[0], "CallerSliceReplaceNamedAlpha")
+
+	insertDiscarded := make([]any, 0, 2)
+	insertCallerDiscard(insertDiscarded, callerSliceInsertHelperPayload{CallerSliceInsertHelperAlpha: "v", CallerSliceInsertHelperBeta: 22})
+	reportTypeField("caller container", "slices insert helper", insertDiscarded[:1][0], "CallerSliceInsertHelperAlpha")
+
+	clonedMap := maps.Clone(map[string]any{"k": callerCloneMapPayload{CallerCloneMapAlpha: "y", CallerCloneMapBeta: 24}})
+	reportTypeField("caller container", "maps clone", clonedMap["k"], "CallerCloneMapAlpha")
+
+	type callerNamedMapClone map[string]any
+	namedMapSource := callerNamedMapClone{"k": callerCloneNamedPayload{CallerCloneNamedAlpha: "z", CallerCloneNamedBeta: 25}}
+	namedMapClone := maps.Clone(namedMapSource)
+	reportTypeField("caller container", "maps clone named", namedMapClone["k"], "CallerCloneNamedAlpha")
+
+	concat := slices.Concat([]any{callerConcatPayload{CallerConcatAlpha: "aa", CallerConcatBeta: 26}}, []any{"x"})
+	reportTypeField("caller container", "slices concat", concat[0], "CallerConcatAlpha")
+
+	type callerConcatSlice []any
+	namedConcat := slices.Concat(callerConcatSlice{callerConcatNamedPayload{CallerConcatNamedAlpha: "bb", CallerConcatNamedBeta: 27}}, callerConcatSlice{nil})
+	reportTypeField("caller container", "slices concat named", namedConcat[0], "CallerConcatNamedAlpha")
+
+	byMap := map[string]any{}
+	foreignstore.StoreCallerMap(byMap, callerMapPayload{CallerMapAlpha: "b", CallerMapBeta: 2})
+	reportTypeField("caller container", "map", byMap["k"], "CallerMapAlpha")
+
+	var array [1]any
+	foreignstore.StoreCallerArrayPtr(&array, callerArrayPtrPayload{CallerArrayPtrAlpha: "c", CallerArrayPtrBeta: 3})
+	reportTypeField("caller container", "array ptr", array[0], "CallerArrayPtrAlpha")
+
+	var syncMap sync.Map
+	foreignstore.CallerSyncMapPut(&syncMap, callerSyncMapPayload{CallerSyncMapAlpha: "d", CallerSyncMapBeta: 4})
+	fv, _ := syncMap.Load("k")
+	reportTypeField("caller container", "sync map", fv, "CallerSyncMapAlpha")
+
+	var atomicValue atomic.Value
+	foreignstore.CallerAtomicValuePut(&atomicValue, callerAtomicValuePayload{CallerAtomicValueAlpha: "e", CallerAtomicValueBeta: 5})
+	reportTypeField("caller container", "atomic value", atomicValue.Load(), "CallerAtomicValueAlpha")
+
+	var atomicPointerStore atomic.Pointer[any]
+	foreignstore.CallerAtomicPointerStore(&atomicPointerStore, callerAtomicPointerStorePayload{CallerAtomicPointerStoreAlpha: "f", CallerAtomicPointerStoreBeta: 6})
+	reportTypeField("caller container", "atomic pointer store", *atomicPointerStore.Load(), "CallerAtomicPointerStoreAlpha")
+
+	var atomicPointerSwap atomic.Pointer[any]
+	foreignstore.CallerAtomicPointerSwap(&atomicPointerSwap, callerAtomicPointerSwapPayload{CallerAtomicPointerSwapAlpha: "s", CallerAtomicPointerSwapBeta: 12})
+	reportTypeField("caller container", "atomic pointer swap", *atomicPointerSwap.Load(), "CallerAtomicPointerSwapAlpha")
+
+	var atomicPointerCAS atomic.Pointer[any]
+	foreignstore.CallerAtomicPointerCompareAndSwap(&atomicPointerCAS, callerAtomicPointerCompareAndSwapPayload{CallerAtomicPointerCASAlpha: "c", CallerAtomicPointerCASBeta: 13})
+	reportTypeField("caller container", "atomic pointer compare and swap", *atomicPointerCAS.Load(), "CallerAtomicPointerCASAlpha")
+
+	generic := make([]any, 1)
+	foreignstore.StoreCallerGenericSlice(generic, callerGenericSlicePayload{CallerGenericSliceAlpha: "g", CallerGenericSliceBeta: 7})
+	reportTypeField("caller container", "generic slice", generic[0], "CallerGenericSliceAlpha")
+
+	ownSlice := make([]any, 1)
+	foreignstore.FillOwnSlice(ownSlice)
+	reportTypeField("caller container", "own slice", ownSlice[0], "OwnValSliceAlpha")
+
+	ownMap := map[string]any{}
+	foreignstore.FillOwnMap(ownMap)
+	reportTypeField("caller container", "own map", ownMap["k"], "OwnValMapAlpha")
+
+	var ownArray [1]any
+	foreignstore.FillOwnArrayPtr(&ownArray)
+	reportTypeField("caller container", "own array ptr", ownArray[0], "OwnValArrayPtrAlpha")
+
+	var ownPtr any
+	foreignstore.FillOwnPtrAny(&ownPtr)
+	reportTypeField("caller container", "own ptr any", ownPtr, "OwnValPtrAnyAlpha")
+
+	var ownSync sync.Map
+	foreignstore.FillOwnSyncMap(&ownSync)
+	ownSyncValue, _ := ownSync.Load("k")
+	reportTypeField("caller container", "own sync map", ownSyncValue, "OwnValSyncMapAlpha")
+
+	var ownAtomic atomic.Value
+	foreignstore.FillOwnAtomic(&ownAtomic)
+	reportTypeField("caller container", "own atomic value", ownAtomic.Load(), "OwnValAtomicAlpha")
+
+	ownSwap := &sync.Map{}
+	foreignstore.FillOwnSwap(ownSwap)
+	swapped, _ := ownSwap.Load("key")
+	reportTypeField("caller container", "own swap", swapped, "OwnValSwapAlpha")
+
+	ownHolder := &foreignstore.OwnHolder{}
+	ownHolder.SetOwn()
+	reportTypeField("caller container", "own holder", ownHolder.Val, "OwnValHolderAlpha")
+
+	ownItems := &foreignstore.OwnItems{Items: make([]any, 1)}
+	ownItems.SetOwn()
+	reportTypeField("caller container", "own items", ownItems.Items[0], "OwnValNestedAlpha")
+
+	ownWrap := make([]any, 1)
+	foreignstore.FillOwnWrap(ownWrap)
+	reportTypeField("caller container", "own wrap", ownWrap[0], "OwnValWrapAlpha")
+
+	ownMixed := make([]any, 1)
+	foreignstore.FillOwnMixed(ownMixed, callerSlicePayload{CallerSliceAlpha: "m", CallerSliceBeta: 12})
+	reportTypeField("caller container", "own mixed", ownMixed[0], "OwnValMixedAlpha")
+
+	wrapped := make([]any, 1)
+	foreignstore.WrapCallerSlice(wrapped, callerWrapPayload{CallerWrapAlpha: "h", CallerWrapBeta: 8})
+	reportTypeField("caller container", "wrap", wrapped[0], "CallerWrapAlpha")
+
+	holder := &foreignstore.CallerHolder{Items: make([]any, 1)}
+	holder.Add(callerMethodPayload{CallerMethodAlpha: "i", CallerMethodBeta: 9})
+	reportTypeField("caller container", "method", holder.Items[0], "CallerMethodAlpha")
+
+	interfaceHolder := &callerIfaceHolder{}
+	foreignstore.FillCallerSetter(interfaceHolder, callerIfacePayload{CallerIfaceAlpha: "l", CallerIfaceBeta: 12})
+	reportTypeField("caller container", "interface helper", interfaceHolder.V, "CallerIfaceAlpha")
+
+	interfaceSlice := make([]any, 1)
+	foreignstore.FillCallerSliceSetter(&callerIfaceSliceHolder{}, interfaceSlice, callerIfaceSlicePayload{CallerIfaceSliceAlpha: "m", CallerIfaceSliceBeta: 13})
+	reportTypeField("caller container", "interface slice helper", interfaceSlice[0], "CallerIfaceSliceAlpha")
+
+	sameSlice := make([]any, 1)
+	storeCallerSliceSame(sameSlice, callerSliceSamePayload{CallerSliceSameAlpha: "j", CallerSliceSameBeta: 10})
+	reportTypeField("caller container", "slice same", sameSlice[0], "CallerSliceSameAlpha")
+
+	sameMap := map[string]any{}
+	storeCallerMapSame(sameMap, callerMapSamePayload{CallerMapSameAlpha: "k", CallerMapSameBeta: 11})
+	reportTypeField("caller container", "map same", sameMap["k"], "CallerMapSameAlpha")
+
+	var unsafeLocal any
+	*(*any)(unsafe.Pointer(&unsafeLocal)) = callerUnsafeLocalPayload{CallerUnsafeLocalAlpha: "l", CallerUnsafeLocalBeta: 12}
+	reportTypeField("caller container", "unsafe local", unsafeLocal, "CallerUnsafeLocalAlpha")
+
+	var unsafeHelper any
+	foreignstore.StoreCallerUnsafe(unsafe.Pointer(&unsafeHelper), callerUnsafeHelperPayload{CallerUnsafeHelperAlpha: "m", CallerUnsafeHelperBeta: 13})
+	reportTypeField("caller container", "unsafe helper", unsafeHelper, "CallerUnsafeHelperAlpha")
+
+	var unsafeGeneric any
+	foreignstore.StoreCallerUnsafeGeneric(unsafe.Pointer(&unsafeGeneric), callerUnsafeGenericPayload{CallerUnsafeGenericAlpha: "n", CallerUnsafeGenericBeta: 14})
+	reportTypeField("caller container", "unsafe generic", unsafeGeneric, "CallerUnsafeGenericAlpha")
+
+	var unsafeIndirect any
+	foreignstore.StoreCallerUnsafeIndirect(&unsafeIndirect, callerUnsafeIndirectPayload{CallerUnsafeIndirectAlpha: "o", CallerUnsafeIndirectBeta: 15})
+	reportTypeField("caller container", "unsafe indirect", unsafeIndirect, "CallerUnsafeIndirectAlpha")
+
+	unsafeSlice := make([]any, 1)
+	*(*any)(unsafe.Pointer(&unsafeSlice[0])) = callerUnsafeSlicePayload{CallerUnsafeSliceAlpha: "p", CallerUnsafeSliceBeta: 16}
+	reportTypeField("caller container", "unsafe slice", unsafeSlice[0], "CallerUnsafeSliceAlpha")
+
+	unsafeHolder := &struct{ V any }{}
+	*(*any)(unsafe.Pointer(&unsafeHolder.V)) = callerUnsafeFieldPayload{CallerUnsafeFieldAlpha: "q", CallerUnsafeFieldBeta: 17}
+	reportTypeField("caller container", "unsafe field", unsafeHolder.V, "CallerUnsafeFieldAlpha")
+
+	*(*any)(unsafe.Pointer(&callerUnsafeGlobal)) = callerUnsafeGlobalPayload{CallerUnsafeGlobalAlpha: "r", CallerUnsafeGlobalBeta: 18}
+	reportTypeField("caller container", "unsafe global", callerUnsafeGlobal, "CallerUnsafeGlobalAlpha")
+}
+
+-- array_value.go --
+package main
+
+import (
+	"test/main/foreignstore"
+)
+
+type arrayRangeLiteralPayload struct {
+	ArrayRangeLiteralAlpha string
+	ArrayRangeLiteralBeta  int
+}
+
+type arrayRangeVariablePayload struct {
+	ArrayRangeVariableAlpha string
+	ArrayRangeVariableBeta  int
+}
+
+type arrayRangeNamedPayload struct {
+	ArrayRangeNamedAlpha string
+	ArrayRangeNamedBeta  int
+}
+
+type arrayFieldRangePayload struct {
+	ArrayFieldRangeAlpha string
+	ArrayFieldRangeBeta  int
+}
+
+type arrayParamRangePayload struct {
+	ArrayParamRangeAlpha string
+	ArrayParamRangeBeta  int
+}
+
+type arrayDepIndexPayload struct {
+	ArrayDepIndexAlpha string
+	ArrayDepIndexBeta  int
+}
+
+type arrayDepRangePayload struct {
+	ArrayDepRangeAlpha string
+	ArrayDepRangeBeta  int
+}
+
+type arrayCopyPayload struct {
+	ArrayCopyAlpha string
+	ArrayCopyBeta  int
+}
+
+type arrayDirectPayload struct {
+	ArrayDirectAlpha string
+	ArrayDirectBeta  int
+}
+
+type arrayPointerRangePayload struct {
+	ArrayPointerRangeAlpha string
+	ArrayPointerRangeBeta  int
+}
+
+type arraySliceIndexPayload struct {
+	ArraySliceIndexAlpha string
+	ArraySliceIndexBeta  int
+}
+
+type arraySliceRangePayload struct {
+	ArraySliceRangeAlpha string
+	ArraySliceRangeBeta  int
+}
+
+type arrayLocalIndexPayload struct {
+	ArrayLocalIndexAlpha string
+	ArrayLocalIndexBeta  int
+}
+
+type arraySliceCopyPayload struct {
+	ArraySliceCopyAlpha string
+	ArraySliceCopyBeta  int
+}
+
+type arrayDepCopyPayload struct {
+	ArrayDepCopyAlpha string
+	ArrayDepCopyBeta  int
+}
+
+type arrayDepThroughPayload struct {
+	ArrayDepThroughAlpha string
+	ArrayDepThroughBeta  int
+}
+
+type arrayDepValuePayload struct {
+	ArrayDepValueAlpha string
+	ArrayDepValueBeta  int
+}
+
+type arrayDepPtrPayload struct {
+	ArrayDepPtrAlpha string
+	ArrayDepPtrBeta  int
+}
+
+type arrayGlobalSlicePayload struct {
+	ArrayGlobalSliceAlpha string
+	ArrayGlobalSliceBeta  int
+}
+
+type arrayGlobalArrayPayload struct {
+	ArrayGlobalArrayAlpha string
+	ArrayGlobalArrayBeta  int
+}
+
+type arrayNamed [1]any
+
+var arrayValueGlobalSlice = make([]any, 1)
+var arrayValueGlobalArray [1]any
+
+func firstArrayElementLocal(a [1]any) any { return a[0] }
+
+func reportArrayParamRange(a [1]any) {
+	for _, v := range a {
+		reportTypeField("array value", "param range", v, "ArrayParamRangeAlpha")
+	}
+}
+
+func checkArrayValueAny() {
+	for _, v := range [1]any{arrayRangeLiteralPayload{
+		ArrayRangeLiteralAlpha: "a", ArrayRangeLiteralBeta: 1,
+	}} {
+		reportTypeField("array value", "range literal", v, "ArrayRangeLiteralAlpha")
+	}
+
+	var variable = [1]any{arrayRangeVariablePayload{
+		ArrayRangeVariableAlpha: "b", ArrayRangeVariableBeta: 2,
+	}}
+	for _, v := range variable {
+		reportTypeField("array value", "range variable", v, "ArrayRangeVariableAlpha")
+	}
+
+	named := arrayNamed{arrayRangeNamedPayload{
+		ArrayRangeNamedAlpha: "c", ArrayRangeNamedBeta: 3,
+	}}
+	for _, v := range named {
+		reportTypeField("array value", "range named", v, "ArrayRangeNamedAlpha")
+	}
+
+	holder := struct{ Items [1]any }{Items: [1]any{arrayFieldRangePayload{
+		ArrayFieldRangeAlpha: "d", ArrayFieldRangeBeta: 4,
+	}}}
+	for _, v := range holder.Items {
+		reportTypeField("array value", "field range", v, "ArrayFieldRangeAlpha")
+	}
+
+	reportArrayParamRange([1]any{arrayParamRangePayload{
+		ArrayParamRangeAlpha: "e", ArrayParamRangeBeta: 5,
+	}})
+
+	reportTypeField("array value", "dep index", foreignstore.FirstArrayElement([1]any{
+		arrayDepIndexPayload{ArrayDepIndexAlpha: "f", ArrayDepIndexBeta: 6},
+	}), "ArrayDepIndexAlpha")
+
+	reportTypeField("array value", "dep range", foreignstore.RangeFirstArray([1]any{
+		arrayDepRangePayload{ArrayDepRangeAlpha: "g", ArrayDepRangeBeta: 7},
+	}), "ArrayDepRangeAlpha")
+
+	var copied [1]any
+	copy(copied[:], []any{arrayCopyPayload{ArrayCopyAlpha: "h", ArrayCopyBeta: 8}})
+	reportTypeField("array value", "copy", copied[0], "ArrayCopyAlpha")
+
+	direct := [1]any{arrayDirectPayload{ArrayDirectAlpha: "i", ArrayDirectBeta: 9}}
+	reportTypeField("array value", "direct", direct[0], "ArrayDirectAlpha")
+
+	pointer := &[1]any{arrayPointerRangePayload{
+		ArrayPointerRangeAlpha: "j", ArrayPointerRangeBeta: 10,
+	}}
+	for _, v := range pointer {
+		reportTypeField("array value", "pointer range", v, "ArrayPointerRangeAlpha")
+	}
+
+	reportTypeField("array value", "slice index return", foreignstore.FirstSliceElement([]any{
+		arraySliceIndexPayload{ArraySliceIndexAlpha: "k", ArraySliceIndexBeta: 11},
+	}), "ArraySliceIndexAlpha")
+
+	reportTypeField("array value", "slice range return", foreignstore.RangeFirstSlice([]any{
+		arraySliceRangePayload{ArraySliceRangeAlpha: "l", ArraySliceRangeBeta: 12},
+	}), "ArraySliceRangeAlpha")
+
+	reportTypeField("array value", "local index return", firstArrayElementLocal([1]any{
+		arrayLocalIndexPayload{ArrayLocalIndexAlpha: "m", ArrayLocalIndexBeta: 13},
+	}), "ArrayLocalIndexAlpha")
+
+	sliceCopied := make([]any, 1)
+	copy(sliceCopied, []any{arraySliceCopyPayload{ArraySliceCopyAlpha: "n", ArraySliceCopyBeta: 14}})
+	reportTypeField("array value", "copy slice", sliceCopied[0], "ArraySliceCopyAlpha")
+
+	depCopied := make([]any, 1)
+	foreignstore.CopySlices(depCopied, []any{arrayDepCopyPayload{ArrayDepCopyAlpha: "o", ArrayDepCopyBeta: 15}})
+	reportTypeField("array value", "dep copy", depCopied[0], "ArrayDepCopyAlpha")
+
+	throughCopied := make([]any, 1)
+	foreignstore.CopyThrough(throughCopied, []any{arrayDepThroughPayload{ArrayDepThroughAlpha: "p", ArrayDepThroughBeta: 16}})
+	reportTypeField("array value", "dep through copy", throughCopied[0], "ArrayDepThroughAlpha")
+
+	valueCopied := make([]any, 1)
+	foreignstore.CopyValue(valueCopied, arrayDepValuePayload{ArrayDepValueAlpha: "q", ArrayDepValueBeta: 17})
+	reportTypeField("array value", "dep value copy", valueCopied[0], "ArrayDepValueAlpha")
+
+	ownCopied := make([]any, 1)
+	foreignstore.CopyOwn(ownCopied)
+	reportTypeField("array value", "dep own copy", ownCopied[0], "CopyOwnAlpha")
+
+	var ptrArray [1]any
+	foreignstore.CopyArrayPtr(&ptrArray, []any{arrayDepPtrPayload{ArrayDepPtrAlpha: "s", ArrayDepPtrBeta: 19}})
+	reportTypeField("array value", "dep ptr array copy", ptrArray[0], "ArrayDepPtrAlpha")
+
+	copy(arrayValueGlobalSlice, []any{arrayGlobalSlicePayload{ArrayGlobalSliceAlpha: "t", ArrayGlobalSliceBeta: 20}})
+	reportTypeField("array value", "global slice copy", arrayValueGlobalSlice[0], "ArrayGlobalSliceAlpha")
+
+	copy(arrayValueGlobalArray[:], []any{arrayGlobalArrayPayload{ArrayGlobalArrayAlpha: "u", ArrayGlobalArrayBeta: 21}})
+	reportTypeField("array value", "global array copy", arrayValueGlobalArray[0], "ArrayGlobalArrayAlpha")
+}
+
+-- foreign_store.go --
+package main
+
+import (
 	"test/main/foreignstore"
 )
 
@@ -2267,26 +4237,550 @@ type foreignHolderPayload struct {
 func checkForeignStores() {
 	box := &foreignstore.Box{}
 	box.Set(foreignFieldPayload{ForeignAlpha: "a", ForeignBeta: 1})
-	reportForeign("field", box.Value, "ForeignAlpha")
+	reportTypeField("foreign store", "field", box.Value, "ForeignAlpha")
 
 	foreignstore.Push(foreignSlicePayload{ForeignGamma: "g", ForeignDelta: 2})
-	reportForeign("slice", foreignstore.Cache[0], "ForeignGamma")
+	reportTypeField("foreign store", "slice", foreignstore.Cache[0], "ForeignGamma")
 
 	foreignstore.Put(foreignMapPayload{ForeignEpsilon: "e", ForeignZeta: 3})
-	reportForeign("map", foreignstore.Index["k"], "ForeignEpsilon")
+	reportTypeField("foreign store", "map", foreignstore.Index["k"], "ForeignEpsilon")
 
-	reportForeign("pass", foreignstore.Identity(foreignPassPayload{ForeignIota: "i", ForeignKappa: 4}), "ForeignIota")
+	reportTypeField("foreign store", "pass", foreignstore.Identity(foreignPassPayload{ForeignIota: "i", ForeignKappa: 4}), "ForeignIota")
 
-	reportForeign("wrap", foreignstore.Wrap(foreignWrapPayload{ForeignWrapAlpha: "w", ForeignWrapBeta: 5}).Value, "ForeignWrapAlpha")
+	reportTypeField("foreign store", "wrap", foreignstore.Wrap(foreignWrapPayload{ForeignWrapAlpha: "w", ForeignWrapBeta: 5}).Value, "ForeignWrapAlpha")
 
 	foreignstore.SetHolder(foreignHolderPayload{ForeignHolderAlpha: "h", ForeignHolderBeta: 6})
-	reportForeign("holder", foreignstore.Holder.Value, "ForeignHolderAlpha")
+	reportTypeField("foreign store", "holder", foreignstore.Holder.Value, "ForeignHolderAlpha")
 }
 
-func reportForeign(route string, value any, field string) {
-	t := reflect.TypeOf(value)
-	f, ok := t.FieldByName(field)
-	fmt.Printf("foreign store %s: type=%s field=%s ok=%v\n", route, t.Name(), f.Name, ok)
+// The foreign package sends these values into an interface-typed channel, so
+// only that package's summary carries the position back to the call sites here.
+type foreignSendPayload struct {
+	ForeignSendAlpha string
+	ForeignSendBeta  int
+}
+
+type foreignSendOnlyPayload struct {
+	ForeignSendOnlyAlpha string
+	ForeignSendOnlyBeta  int
+}
+
+type foreignSendPtrPayload struct {
+	ForeignSendPtrAlpha string
+	ForeignSendPtrBeta  int
+}
+
+type foreignMethodPayload struct {
+	ForeignMethodAlpha string
+	ForeignMethodBeta  int
+}
+
+type foreignBoxPayload struct {
+	ForeignBoxAlpha string
+	ForeignBoxBeta  int
+}
+
+type foreignRelayPayload struct {
+	ForeignRelayAlpha string
+	ForeignRelayBeta  int
+}
+
+type foreignGlobalPayload struct {
+	ForeignGlobalAlpha string
+	ForeignGlobalBeta  int
+}
+
+type foreignChanMapPayload struct {
+	ForeignChanMapAlpha string
+	ForeignChanMapBeta  int
+}
+
+type foreignChanSlicePayload struct {
+	ForeignChanSliceAlpha string
+	ForeignChanSliceBeta  int
+}
+
+type foreignChanWrapPayload struct {
+	ForeignChanWrapAlpha string
+	ForeignChanWrapBeta  int
+}
+
+type foreignPtrMethodPayload struct {
+	ForeignPtrMethodAlpha string
+	ForeignPtrMethodBeta  int
+}
+
+type foreignSelectSendPayload struct {
+	ForeignSelectSendAlpha string
+	ForeignSelectSendBeta  int
+}
+
+func checkForeignChan() {
+	direct := make(chan any, 1)
+	foreignstore.SendChan(direct, foreignSendPayload{ForeignSendAlpha: "a", ForeignSendBeta: 1})
+	reportTypeField("foreign store", "chan send", <-direct, "ForeignSendAlpha")
+
+	only := make(chan any, 1)
+	foreignstore.SendChanOnly(only, foreignSendOnlyPayload{ForeignSendOnlyAlpha: "b", ForeignSendOnlyBeta: 2})
+	reportTypeField("foreign store", "chan send-only", <-only, "ForeignSendOnlyAlpha")
+
+	ptr := make(chan any, 1)
+	foreignstore.SendChanPtr(&ptr, foreignSendPtrPayload{ForeignSendPtrAlpha: "c", ForeignSendPtrBeta: 3})
+	reportTypeField("foreign store", "chan ptr", <-ptr, "ForeignSendPtrAlpha")
+
+	method := make(chan any, 1)
+	foreignstore.ChanCarrier{Ch: method}.SendChan(foreignMethodPayload{ForeignMethodAlpha: "d", ForeignMethodBeta: 4})
+	reportTypeField("foreign store", "chan method", <-method, "ForeignMethodAlpha")
+
+	boxField := make(chan any, 1)
+	foreignstore.SendChanBox(&foreignstore.ChanBox{Ch: boxField}, foreignBoxPayload{ForeignBoxAlpha: "e", ForeignBoxBeta: 5})
+	reportTypeField("foreign store", "chan box", <-boxField, "ForeignBoxAlpha")
+
+	in := make(chan any, 1)
+	out := make(chan any, 1)
+	in <- foreignRelayPayload{ForeignRelayAlpha: "f", ForeignRelayBeta: 6}
+	foreignstore.RelayChan(in, out)
+	reportTypeField("foreign store", "chan relay", <-out, "ForeignRelayAlpha")
+
+	foreignstore.SendGlobal(foreignGlobalPayload{ForeignGlobalAlpha: "g", ForeignGlobalBeta: 7})
+	reportTypeField("foreign store", "chan global", <-foreignstore.GlobalChan, "ForeignGlobalAlpha")
+
+	byMap := map[string]chan any{"k": make(chan any, 1)}
+	foreignstore.SendMap(byMap, foreignChanMapPayload{ForeignChanMapAlpha: "h", ForeignChanMapBeta: 8})
+	reportTypeField("foreign store", "chan map", <-byMap["k"], "ForeignChanMapAlpha")
+
+	bySlice := []chan any{make(chan any, 1)}
+	foreignstore.SendSlice(bySlice, foreignChanSlicePayload{ForeignChanSliceAlpha: "i", ForeignChanSliceBeta: 9})
+	reportTypeField("foreign store", "chan slice", <-bySlice[0], "ForeignChanSliceAlpha")
+
+	wrapped := make(chan any, 1)
+	foreignstore.WrapSend(wrapped, foreignChanWrapPayload{ForeignChanWrapAlpha: "j", ForeignChanWrapBeta: 10})
+	reportTypeField("foreign store", "chan wrap", <-wrapped, "ForeignChanWrapAlpha")
+
+	ptrCarrier := &foreignstore.PtrCarrier{Ch: make(chan any, 1)}
+	ptrCarrier.SendPtr(foreignPtrMethodPayload{ForeignPtrMethodAlpha: "k", ForeignPtrMethodBeta: 11})
+	reportTypeField("foreign store", "chan ptr method", <-ptrCarrier.Ch, "ForeignPtrMethodAlpha")
+
+	own := make(chan any, 1)
+	foreignstore.SendOwn(own)
+	reportTypeField("foreign store", "chan own", <-own, "OwnSendAlpha")
+
+	selectSend := make(chan any, 1)
+	foreignstore.SendSelectChan(selectSend, foreignSelectSendPayload{ForeignSelectSendAlpha: "l", ForeignSelectSendBeta: 12})
+	reportTypeField("foreign store", "chan select send", <-selectSend, "ForeignSelectSendAlpha")
+}
+
+-- local_return.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"test/main/foreignstore"
+)
+
+// A concrete type that reaches reflection only through a same-package helper's
+// interface parameter must keep its field names, just like the routes through
+// an imported package. Each route uses its own struct type and field name,
+// because reflection records names per type and one agreeing route would
+// otherwise mask the others.
+type localReturnDirect struct{ LocalReturnDirectField string }
+type localReturnIdentity struct{ LocalReturnIdentityField string }
+type localReturnNamed struct{ LocalReturnNamedField string }
+type localReturnChain struct{ LocalReturnChainField string }
+type localReturnSlice struct{ LocalReturnSliceField string }
+type localReturnAppend struct{ LocalReturnAppendField string }
+type localReturnArray struct{ LocalReturnArrayField string }
+type localReturnMap struct{ LocalReturnMapField string }
+type localReturnStruct struct{ LocalReturnStructField string }
+type localReturnPointer struct{ LocalReturnPointerField string }
+type localReturnNamedSlice struct{ LocalReturnNamedSliceField string }
+type localReturnIndex struct{ LocalReturnIndexField string }
+type localReturnClosure struct{ LocalReturnClosureField string }
+type localReturnMethod struct{ LocalReturnMethodField string }
+type localReturnVariadic struct{ LocalReturnVariadicField string }
+type localReturnImported struct{ LocalReturnImportedField string }
+
+type localReturnSliceType []any
+
+func localReturnIdentityFn(v any) any                    { return v }
+func localReturnNamedFn(v any) (out any)                 { return v }
+func localReturnChainFn(v any) any                       { return localReturnNamedFn(localReturnIdentityFn(v)) }
+func localReturnSliceFn(v any) []any                     { return []any{v} }
+func localReturnAppendFn(v any) []any                    { return append([]any{}, v) }
+func localReturnArrayFn(v any) [1]any                    { return [1]any{v} }
+func localReturnMapFn(v any) map[string]any              { return map[string]any{"k": v} }
+func localReturnStructFn(v any) struct{ V any }          { return struct{ V any }{V: v} }
+func localReturnPointerFn(v any) *[]any                  { s := []any{v}; return &s }
+func localReturnNamedSliceFn(v any) localReturnSliceType { return localReturnSliceType{v} }
+func localReturnIndexFn(v any) []any                     { s := make([]any, 1); s[0] = v; return s }
+func localReturnVariadicFn(vals ...any) []any            { return vals }
+
+type localReturnMethodHolder struct{}
+
+func (localReturnMethodHolder) pass(v any) any { return v }
+
+func showLocalReturn(route string, value any) {
+	b, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("local return %s: %s\n", route, b)
+}
+
+func checkLocalReturn() {
+	showLocalReturn("direct", []any{localReturnDirect{LocalReturnDirectField: "a"}})
+	showLocalReturn("identity", localReturnIdentityFn(localReturnIdentity{LocalReturnIdentityField: "b"}))
+	showLocalReturn("named", localReturnNamedFn(localReturnNamed{LocalReturnNamedField: "c"}))
+	showLocalReturn("chain", localReturnChainFn(localReturnChain{LocalReturnChainField: "d"}))
+	showLocalReturn("slice", localReturnSliceFn(localReturnSlice{LocalReturnSliceField: "e"}))
+	showLocalReturn("append", localReturnAppendFn(localReturnAppend{LocalReturnAppendField: "f"}))
+	showLocalReturn("array", localReturnArrayFn(localReturnArray{LocalReturnArrayField: "g"}))
+	showLocalReturn("map", localReturnMapFn(localReturnMap{LocalReturnMapField: "h"}))
+	showLocalReturn("struct", localReturnStructFn(localReturnStruct{LocalReturnStructField: "i"}))
+	showLocalReturn("pointer", localReturnPointerFn(localReturnPointer{LocalReturnPointerField: "j"}))
+	showLocalReturn("namedslice", localReturnNamedSliceFn(localReturnNamedSlice{LocalReturnNamedSliceField: "k"}))
+	showLocalReturn("index", localReturnIndexFn(localReturnIndex{LocalReturnIndexField: "l"}))
+	closure := func(v any) []any { return []any{v} }
+	showLocalReturn("closure", closure(localReturnClosure{LocalReturnClosureField: "m"}))
+	showLocalReturn("method", localReturnMethodHolder{}.pass(localReturnMethod{LocalReturnMethodField: "n"}))
+	showLocalReturn("variadic", localReturnVariadicFn(localReturnVariadic{LocalReturnVariadicField: "o"}))
+	showLocalReturn("imported", foreignstore.Identity(localReturnImported{LocalReturnImportedField: "p"}))
+}
+
+-- hiddenmethod.go --
+package main
+
+import (
+	"fmt"
+	"reflect"
+)
+
+// A field whose name equals a promoted method's name keeps that method out of
+// the method set: the field is at depth zero and wins the selector. Obfuscation
+// has to preserve that, so such a field is named like the method it hides
+// rather than with the struct's hash.
+type hiddenInner struct{}
+
+func (hiddenInner) HiddenMethod() string         { return "inner" }
+func (*hiddenInner) HiddenPointerMethod() string { return "ptr" }
+
+type hidesPromoted struct {
+	hiddenInner
+	HiddenMethod        struct{}
+	HiddenPointerMethod struct{}
+}
+
+// keepsPromoted is the control: without the fields, both methods are promoted.
+type keepsPromoted struct {
+	hiddenInner
+}
+
+func checkHiddenMethods() {
+	for _, check := range []struct {
+		label string
+		typ   reflect.Type
+	}{
+		{"hides promoted value", reflect.TypeOf(hidesPromoted{})},
+		{"hides promoted pointer", reflect.TypeOf(&hidesPromoted{})},
+		{"keeps promoted value", reflect.TypeOf(keepsPromoted{})},
+		{"keeps promoted pointer", reflect.TypeOf(&keepsPromoted{})},
+	} {
+		var names []string
+		for i := 0; i < check.typ.NumMethod(); i++ {
+			names = append(names, check.typ.Method(i).Name)
+		}
+		fmt.Printf("%s: %d %v\n", check.label, check.typ.NumMethod(), names)
+	}
+	var v any = hidesPromoted{}
+	_, ok := v.(interface{ HiddenMethod() string })
+	fmt.Println("hides promoted interface:", ok)
+	fmt.Println("hidden field name:", reflect.TypeOf(hidesPromoted{}).Field(1).Name)
+	checkEmbeddedHiddenMethods()
+}
+
+// An embedded field is named after the type it embeds, and that name is what
+// hides a promoted method even when the embedded type has a different hash.
+type HiddenMethod struct{}
+
+type hidesThroughEmbedded struct {
+	hiddenInner
+	HiddenMethod
+}
+
+// A type carrying a method named after itself hides that method when it is
+// embedded: the field's name and the method's name coincide again, and here the
+// method is only promoted through the hiding field itself.
+type SelfNamed struct{}
+
+func (SelfNamed) SelfNamed() string { return "self" }
+
+type hidesOwnMethod struct {
+	SelfNamed
+}
+
+// An embedded interface is named after its type as well, so the field hides the
+// interface's method of the same name.
+type SelfIface interface{ SelfIface() string }
+
+type hidesIfaceMethod struct{ SelfIface }
+
+type GenericHidden[T any] struct{ V T }
+
+func (GenericHidden[T]) GenericHidden() {}
+
+type genericOuter[T any] struct {
+	*GenericHidden[T] `json:"payload"`
+}
+
+func checkEmbeddedHiddenMethods() {
+	for _, check := range []struct {
+		label string
+		typ   reflect.Type
+	}{
+		{"hides through embedded value", reflect.TypeOf(hidesThroughEmbedded{})},
+		{"hides through embedded pointer", reflect.TypeOf(&hidesThroughEmbedded{})},
+		{"hides own method value", reflect.TypeOf(hidesOwnMethod{})},
+		{"hides own method pointer", reflect.TypeOf(&hidesOwnMethod{})},
+		{"hides interface method", reflect.TypeOf(hidesIfaceMethod{})},
+		{"hides interface method pointer", reflect.TypeOf(&hidesIfaceMethod{})},
+		{"keeps own method", reflect.TypeOf(SelfNamed{})},
+		{"keeps interface method", reflect.TypeOf((*SelfIface)(nil)).Elem()},
+	} {
+		var names []string
+		for i := 0; i < check.typ.NumMethod(); i++ {
+			names = append(names, check.typ.Method(i).Name)
+		}
+		fmt.Printf("%s: %d %v\n", check.label, check.typ.NumMethod(), names)
+	}
+	var embedded any = hidesThroughEmbedded{}
+	_, embeddedOK := embedded.(interface{ HiddenMethod() string })
+	fmt.Println("hides through embedded interface:", embeddedOK)
+	var own any = hidesOwnMethod{}
+	_, ownOK := own.(interface{ SelfNamed() string })
+	fmt.Println("hides own method interface:", ownOK)
+	var iface any = hidesIfaceMethod{}
+	_, ifaceOK := iface.(interface{ SelfIface() string })
+	fmt.Println("hides interface method assertion:", ifaceOK)
+	fmt.Println("embedded field name:", reflect.TypeOf(hidesThroughEmbedded{}).Field(1).Name)
+	fmt.Println("own method field name:", reflect.TypeOf(hidesOwnMethod{}).Field(0).Name)
+	fmt.Println("interface field name:", reflect.TypeOf(hidesIfaceMethod{}).Field(0).Name)
+
+	// A generic embedding must keep the outer type parameter in scope.
+	g := genericOuter[int]{GenericHidden: &GenericHidden[int]{V: 42}}
+	gt := reflect.TypeOf(g)
+	fmt.Println("generic hidden:", g.GenericHidden.V, gt.NumMethod(), gt.Field(0).Name, gt.Field(0).Tag.Get("json"))
+
+	// The package already embeds a different HiddenMethod above.
+	type HiddenMethod struct{ Value int }
+	type local struct {
+		hiddenInner
+		HiddenMethod
+	}
+	l := local{HiddenMethod: HiddenMethod{Value: 17}}
+	fmt.Println("local hidden:", l.HiddenMethod.Value, reflect.TypeOf(l).NumMethod())
+	type tagged struct {
+		hiddenInner "\x00garble:embed:unrelated\x00original"
+	}
+	f := reflect.TypeOf(tagged{}).Field(0)
+	fmt.Println("escaped tag:", f.Name, string(f.Tag) == "\x00garble:embed:unrelated\x00original")
+}
+
+-- embeddedrecord.go --
+package main
+
+import (
+	"fmt"
+	"reflect"
+	"time"
+)
+
+// An embedded field has no name of its own: its declaration and every selector
+// spell the type or alias it embeds, so the reflection record for the field has
+// to be that type's name. A struct-shape hash names a field which the compiled
+// source never declares, and for an alias nothing else restores the name.
+type embeddedNamedRecord struct{ NamedRecordField int }
+
+type embeddedAliasRecord = embeddedNamedRecord
+
+type embeddedGenericRecord[T any] struct{ GenericRecordField T }
+
+// An alias declared here keeps its own obfuscated name even though the type it
+// aliases belongs to a package Garble does not obfuscate.
+type embeddedStdAliasRecord = time.Time
+
+type embeddedPtrRecord struct{ PtrRecordField bool }
+
+type reflectsEmbeddedRecords struct {
+	embeddedNamedRecord // control: a named type's own record restores this
+	embeddedAliasRecord
+	embeddedGenericRecord[int]
+	embeddedStdAliasRecord
+	*embeddedPtrRecord
+}
+
+var _ = reflect.TypeOf(reflectsEmbeddedRecords{})
+
+func checkEmbeddedRecords() {
+	typ := reflect.TypeOf(reflectsEmbeddedRecords{})
+	for _, name := range []string{
+		"embeddedNamedRecord",
+		"embeddedAliasRecord",
+		"embeddedGenericRecord",
+		"embeddedStdAliasRecord",
+		"embeddedPtrRecord",
+	} {
+		field, ok := typ.FieldByName(name)
+		fmt.Printf("embedded record %s: %t %q\n", name, ok, field.Name)
+	}
+}
+
+-- slice_array.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+)
+
+// Reading an element through a slice-to-array pointer conversion must keep
+// the concrete type stored in the slice, as a direct index or an array does.
+// Each route uses its own struct type, since reflection records fields by the
+// identity of their struct.
+type sliceArrayDirect struct {
+	SliceArrayDirectA string
+	SliceArrayDirectB int
+}
+
+type sliceArrayPointer struct {
+	SliceArrayPointerA string
+	SliceArrayPointerB int
+}
+
+type sliceArrayHelper struct {
+	SliceArrayHelperA string
+	SliceArrayHelperB int
+}
+
+type sliceArrayRange struct {
+	SliceArrayRangeA string
+	SliceArrayRangeB int
+}
+
+type sliceArrayValue struct {
+	SliceArrayValueA string
+	SliceArrayValueB int
+}
+
+type sliceArrayStore struct {
+	SliceArrayStoreA string
+	SliceArrayStoreB int
+}
+
+type sliceArrayClosure struct {
+	SliceArrayClosureA string
+	SliceArrayClosureB int
+}
+
+type sliceArrayDeref struct {
+	SliceArrayDerefA string
+	SliceArrayDerefB int
+}
+
+type sliceArrayReturnedElement struct {
+	SliceArrayReturnedElementA string
+	SliceArrayReturnedElementB int
+}
+
+type sliceArrayReturnedPtr struct {
+	SliceArrayReturnedPtrA string
+	SliceArrayReturnedPtrB int
+}
+
+type sliceArraySliceControl struct {
+	SliceArraySliceControlA string
+	SliceArraySliceControlB int
+}
+
+type sliceArrayPtrControl struct {
+	SliceArrayPtrControlA string
+	SliceArrayPtrControlB int
+}
+
+func sliceArrayEmit(label string, v any, field string) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		fmt.Printf("%s error %v\n", label, err)
+		return
+	}
+	_, ok := reflect.TypeOf(v).FieldByName(field)
+	fmt.Printf("%s %s %v\n", label, data, ok)
+}
+
+func takeSliceArray(s []any) {
+	p := (*[1]any)(s)
+	sliceArrayEmit("slice array helper", p[0], "SliceArrayHelperA")
+}
+
+func sliceArrayReturnElement(s []any) any {
+	p := (*[1]any)(s)
+	return p[0]
+}
+
+func sliceArrayToPtr(s []any) *[1]any {
+	return (*[1]any)(s)
+}
+
+func checkSliceArrayReflect() {
+	s1 := []any{sliceArrayDirect{"direct-a", 1}}
+	sliceArrayEmit("slice array direct", (*[1]any)(s1)[0], "SliceArrayDirectA")
+
+	s2 := []any{sliceArrayPointer{"pointer-b", 2}}
+	p2 := (*[1]any)(s2)
+	sliceArrayEmit("slice array pointer", p2[0], "SliceArrayPointerA")
+
+	s3 := []any{sliceArrayHelper{"helper-c", 3}}
+	takeSliceArray(s3)
+
+	s4 := []any{sliceArrayRange{"range-d", 4}}
+	p4 := (*[1]any)(s4)
+	for _, v := range *p4 {
+		sliceArrayEmit("slice array range", v, "SliceArrayRangeA")
+	}
+
+	s5 := []any{sliceArrayValue{"value-e", 5}}
+	a5 := [1]any(s5)
+	sliceArrayEmit("slice array value", a5[0], "SliceArrayValueA")
+
+	p6 := (*[1]any)(make([]any, 1))
+	p6[0] = sliceArrayStore{"store-f", 6}
+	sliceArrayEmit("slice array store", p6[0], "SliceArrayStoreA")
+
+	s7 := []any{sliceArrayClosure{"closure-g", 7}}
+	func() {
+		p := (*[1]any)(s7)
+		sliceArrayEmit("slice array closure", p[0], "SliceArrayClosureA")
+	}()
+
+	s8 := []any{sliceArrayDeref{"deref-h", 8}}
+	p8 := (*[1]any)(s8)
+	a8 := *p8
+	sliceArrayEmit("slice array deref", a8[0], "SliceArrayDerefA")
+
+	s11 := []any{sliceArrayReturnedElement{"returned-element-k", 11}}
+	sliceArrayEmit("slice array returned element", sliceArrayReturnElement(s11), "SliceArrayReturnedElementA")
+
+	s12 := []any{sliceArrayReturnedPtr{"returned-ptr-l", 12}}
+	sliceArrayEmit("slice array returned ptr", sliceArrayToPtr(s12)[0], "SliceArrayReturnedPtrA")
+
+	s9 := []any{sliceArraySliceControl{"control-slice-i", 9}}
+	sliceArrayEmit("slice array slice control", s9[0], "SliceArraySliceControlA")
+
+	a10 := [1]any{sliceArrayPtrControl{"control-ptr-j", 10}}
+	p10 := &a10
+	sliceArrayEmit("slice array pointer control", p10[0], "SliceArrayPtrControlA")
 }
 
 -- main.stdout --
@@ -2317,6 +4811,11 @@ typefor generic method pointer: TypeForMethodPointerField MethodValueField
 typeof generic method two params: TypeOfMethodTwoField MethodArgField
 typefor generic method foreign: TypeForMethodForeignField MethodValueField
 typeof generic method foreign: TypeOfMethodForeignField MethodArgField
+typefor value map: TypeForValueMap ValueMapField
+typefor value field: TypeForValueField ValueField
+typefor value argument: TypeForValueArg ValueArgField
+typefor value generic method: TypeForValueMethod ValueMethodField
+typefor value generic receiver: TypeForValueReceiver ValueReceiverField
 map key: MapKeyReflect KeyName
 func arg: FuncArgReflect ArgName
 method arg: MethodArgReflect MethodArgName
@@ -2346,6 +4845,7 @@ SiblingField:"sibling"
 wrapper: wrapped true
 {{indirect-with 3} {indirect-without 4} { 0}}
 IndirectNamedWithReflect{IndirectUnobfuscated:"indirect-with", DuplicateFieldName:3}
+foreign embedded alias: ReflectEmbeddedAlias true
 ReflectionField
 {0}
 VariadicReflection{ReflectionField:"variadic"}
@@ -2365,6 +4865,31 @@ any table pointer: {"Alpha":"a","Beta":1} <nil>
 cross-package any: {"CrossAlpha":"a","CrossBeta":1} <nil> true "a"
 map any: {"MapAnyAlpha":"a","MapAnyBeta":1} <nil> true "a"
 chan any: {"ChanAnyAlpha":"a","ChanAnyBeta":1} <nil> true "a"
+field read map: {"FieldReadMapAlpha":"m","FieldReadMapBeta":1} true "m"
+field read conv: {"FieldReadConvAlpha":"c","FieldReadConvBeta":2} true "c"
+field read ret: {"FieldReadRetAlpha":"r","FieldReadRetBeta":3} true "r"
+map comma any: ok=true {"MapCommaAlpha":"a","MapCommaBeta":1} <nil> true "a"
+map comma global any: ok=true {"MapCommaGlobalAlpha":"a","MapCommaGlobalBeta":1} <nil> true "a"
+map comma field any: ok=true {"MapCommaFieldAlpha":"a","MapCommaFieldBeta":1} <nil> true "a"
+map comma param any: ok=true {"MapCommaParamAlpha":"a","MapCommaParamBeta":1} <nil> true "a"
+chan comma any: ok=true {"ChanCommaAlpha":"a","ChanCommaBeta":1} <nil> true "a"
+chan comma param any: ok=true {"ChanCommaParamAlpha":"a","ChanCommaParamBeta":1} <nil> true "a"
+chan comma field any: ok=true {"ChanCommaFieldAlpha":"a","ChanCommaFieldBeta":1} <nil> true "a"
+select receive any: {"SelectAnyAlpha":"a","SelectAnyBeta":1} <nil> true "a"
+select comma any: ok=true {"SelectCommaAnyAlpha":"a","SelectCommaAnyBeta":1} <nil> true "a"
+select send/receive any: {"SelectSendRecvAlpha":"a","SelectSendRecvBeta":1} <nil> true "a"
+range chan any: {"RangeChanAlpha":"a","RangeChanBeta":1} <nil> true "a"
+assert plain any: {"AssertPlainAlpha":"a","AssertPlainBeta":1} <nil> true "a"
+assert comma any: ok=true {"AssertCommaAlpha":"a","AssertCommaBeta":1} <nil> true "a"
+assert switch any: {"AssertSwitchAlpha":"a","AssertSwitchBeta":1} <nil> true "a"
+assert concrete any: {"AssertConcreteAlpha":"a","AssertConcreteBeta":1} <nil> true "a"
+assert concrete comma any: ok=true {"AssertConcreteCommaAlpha":"a","AssertConcreteCommaBeta":1} <nil> true "a"
+select send default any: {"SelectSendDefaultAlpha":"a","SelectSendDefaultBeta":1} <nil> true "a"
+select send closure any: {"SelectSendClosureAlpha":"b","SelectSendClosureBeta":2} <nil> true "b"
+select send param any: {"SelectSendParamAlpha":"c","SelectSendParamBeta":3} <nil> true "c"
+select send global any: {"SelectSendGlobalAlpha":"d","SelectSendGlobalBeta":4} <nil> true "d"
+select send named chan any: {"SelectSendNamedAlpha":"e","SelectSendNamedBeta":5} <nil> true "e"
+named chan any: {"SelectSendNamedOrdAlpha":"f","SelectSendNamedOrdBeta":6} <nil> true "f"
 chan param any: {"ChanParamAlpha":"a","ChanParamBeta":1} <nil> true "a"
 chan closure any: {"ChanClosureAlpha":"a","ChanClosureBeta":1} <nil> true "a"
 chan field any: {"ChanFieldAlpha":"a","ChanFieldBeta":1} <nil> true "a"
@@ -2399,6 +4924,186 @@ foreign store map: type=foreignMapPayload field=ForeignEpsilon ok=true
 foreign store pass: type=foreignPassPayload field=ForeignIota ok=true
 foreign store wrap: type=foreignWrapPayload field=ForeignWrapAlpha ok=true
 foreign store holder: type=foreignHolderPayload field=ForeignHolderAlpha ok=true
+closure capture anon: {"ClosureCaptureAnonAlpha":"a"} <nil> true "a"
+closure capture copied: {"ClosureCaptureCopiedAlpha":"b"} <nil> true "b"
+closure capture named: {"ClosureCaptureNamedAlpha":"c"} <nil> true "c"
+closure capture returned: {"ClosureCaptureReturnedAlpha":"d"} <nil> true "d"
+closure capture nested: {"ClosureCaptureNestedAlpha":"e"} <nil> true "e"
+closure capture method: {"ClosureCaptureMethodAlpha":"f"} <nil> true "f"
+closure capture named iface: {"ClosureCaptureInterfaceAlpha":"g"} <nil> true "g"
+closure capture explicit: {"ClosureCaptureExplicitAlpha":"h"} <nil> true "h"
+closure local assign: {"ClosureLocal01Field":"a"} <nil> true
+closure local stored: {"ClosureLocal02Field":"b"} <nil> true
+closure local inner: {"ClosureLocal03Field":"c"} <nil> true
+closure local defer: {"ClosureLocal04Field":"d"} <nil> true
+closure local result: {"ClosureLocal05Field":"e"} <nil> true
+closure local append: {"ClosureLocal06Field":"f"} <nil> true
+closure local index: {"ClosureLocal07Field":"g"} <nil> true
+closure local map: {"ClosureLocal08Field":"h"} <nil> true
+closure local nested: {"ClosureLocal10Field":"i"} <nil> true
+closure local pair: {"ClosureLocal11Field":"j"} <nil> true
+closure local pointer: {"ClosureLocal12Field":"k"} <nil> true
+closure local returned: {"ClosureLocal13Field":"l"} <nil> true
+closure local goroutine: {"ClosureLocal14Field":"m"} <nil> true
+closure local variadic: {"ClosureLocal17Field":"n"} <nil> true
+closure local param slice: {"ClosureParamSliceAlpha":"a"} <nil> true
+closure local param index: {"ClosureParamIndexAlpha":"b"} <nil> true
+closure local param map: {"ClosureParamMapAlpha":"c"} <nil> true
+closure local param any: {"ClosureParamAnyAlpha":"d"} <nil> true
+closure local param array: {"ClosureParamArrayAlpha":"e"} <nil> true
+closure local param callback: {"ClosureParamCallbackAlpha":"f"} <nil> true
+foreign store chan send: type=foreignSendPayload field=ForeignSendAlpha ok=true
+foreign store chan send-only: type=foreignSendOnlyPayload field=ForeignSendOnlyAlpha ok=true
+foreign store chan ptr: type=foreignSendPtrPayload field=ForeignSendPtrAlpha ok=true
+foreign store chan method: type=foreignMethodPayload field=ForeignMethodAlpha ok=true
+foreign store chan box: type=foreignBoxPayload field=ForeignBoxAlpha ok=true
+foreign store chan relay: type=foreignRelayPayload field=ForeignRelayAlpha ok=true
+foreign store chan global: type=foreignGlobalPayload field=ForeignGlobalAlpha ok=true
+foreign store chan map: type=foreignChanMapPayload field=ForeignChanMapAlpha ok=true
+foreign store chan slice: type=foreignChanSlicePayload field=ForeignChanSliceAlpha ok=true
+foreign store chan wrap: type=foreignChanWrapPayload field=ForeignChanWrapAlpha ok=true
+foreign store chan ptr method: type=foreignPtrMethodPayload field=ForeignPtrMethodAlpha ok=true
+foreign store chan own: type=OwnSend field=OwnSendAlpha ok=true
+foreign store chan select send: type=foreignSelectSendPayload field=ForeignSelectSendAlpha ok=true
+local return direct: [{"LocalReturnDirectField":"a"}]
+local return identity: {"LocalReturnIdentityField":"b"}
+local return named: {"LocalReturnNamedField":"c"}
+local return chain: {"LocalReturnChainField":"d"}
+local return slice: [{"LocalReturnSliceField":"e"}]
+local return append: [{"LocalReturnAppendField":"f"}]
+local return array: [{"LocalReturnArrayField":"g"}]
+local return map: {"k":{"LocalReturnMapField":"h"}}
+local return struct: {"V":{"LocalReturnStructField":"i"}}
+local return pointer: [{"LocalReturnPointerField":"j"}]
+local return namedslice: [{"LocalReturnNamedSliceField":"k"}]
+local return index: [{"LocalReturnIndexField":"l"}]
+local return closure: [{"LocalReturnClosureField":"m"}]
+local return method: {"LocalReturnMethodField":"n"}
+local return variadic: [{"LocalReturnVariadicField":"o"}]
+local return imported: {"LocalReturnImportedField":"p"}
+caller container slice: type=callerSlicePayload field=CallerSliceAlpha ok=true
+caller container maps copy: type=callerMapsCopyPayload field=CallerMapsCopyAlpha ok=true
+caller container maps copy global: type=callerMapsCopyGlobalPayload field=CallerMapsCopyGlobalAlpha ok=true
+caller container maps copy named: type=callerMapsCopyNamedPayload field=CallerMapsCopyNamedAlpha ok=true
+caller container maps copy key: type=callerMapsCopyKeyPayload field=CallerMapsCopyKeyAlpha ok=true
+caller container maps copy value: type=callerMapsCopyKeyValuePayload field=CallerMapsCopyKeyValueAlpha ok=true
+caller container maps copy helper: type=callerMapsCopyHelperPayload field=CallerMapsCopyHelperAlpha ok=true
+caller container ranged map: type=callerRangedMapPayload field=CallerRangedMapAlpha ok=true
+caller container generic ranged map: type=callerGenericCopyPayload field=CallerGenericCopyAlpha ok=true
+caller container foreign ranged map: type=callerForeignRangePayload field=CallerForeignRangeAlpha ok=true
+caller container slices insert named: type=callerSliceInsertNamedPayload field=CallerSliceInsertNamedAlpha ok=true
+caller container slices replace named: type=callerSliceReplaceNamedPayload field=CallerSliceReplaceNamedAlpha ok=true
+caller container slices insert helper: type=callerSliceInsertHelperPayload field=CallerSliceInsertHelperAlpha ok=true
+caller container maps clone: type=callerCloneMapPayload field=CallerCloneMapAlpha ok=true
+caller container maps clone named: type=callerCloneNamedPayload field=CallerCloneNamedAlpha ok=true
+caller container slices concat: type=callerConcatPayload field=CallerConcatAlpha ok=true
+caller container slices concat named: type=callerConcatNamedPayload field=CallerConcatNamedAlpha ok=true
+caller container map: type=callerMapPayload field=CallerMapAlpha ok=true
+caller container array ptr: type=callerArrayPtrPayload field=CallerArrayPtrAlpha ok=true
+caller container sync map: type=callerSyncMapPayload field=CallerSyncMapAlpha ok=true
+caller container atomic value: type=callerAtomicValuePayload field=CallerAtomicValueAlpha ok=true
+caller container atomic pointer store: type=callerAtomicPointerStorePayload field=CallerAtomicPointerStoreAlpha ok=true
+caller container atomic pointer swap: type=callerAtomicPointerSwapPayload field=CallerAtomicPointerSwapAlpha ok=true
+caller container atomic pointer compare and swap: type=callerAtomicPointerCompareAndSwapPayload field=CallerAtomicPointerCASAlpha ok=true
+caller container generic slice: type=callerGenericSlicePayload field=CallerGenericSliceAlpha ok=true
+caller container own slice: type=OwnValSlice field=OwnValSliceAlpha ok=true
+caller container own map: type=OwnValMap field=OwnValMapAlpha ok=true
+caller container own array ptr: type=OwnValArrayPtr field=OwnValArrayPtrAlpha ok=true
+caller container own ptr any: type=OwnValPtrAny field=OwnValPtrAnyAlpha ok=true
+caller container own sync map: type=OwnValSyncMap field=OwnValSyncMapAlpha ok=true
+caller container own atomic value: type=OwnValAtomic field=OwnValAtomicAlpha ok=true
+caller container own swap: type=OwnValSwap field=OwnValSwapAlpha ok=true
+caller container own holder: type=OwnValHolder field=OwnValHolderAlpha ok=true
+caller container own items: type=OwnValNested field=OwnValNestedAlpha ok=true
+caller container own wrap: type=OwnValWrap field=OwnValWrapAlpha ok=true
+caller container own mixed: type=OwnValMixed field=OwnValMixedAlpha ok=true
+caller container wrap: type=callerWrapPayload field=CallerWrapAlpha ok=true
+caller container method: type=callerMethodPayload field=CallerMethodAlpha ok=true
+caller container interface helper: type=callerIfacePayload field=CallerIfaceAlpha ok=true
+caller container interface slice helper: type=callerIfaceSlicePayload field=CallerIfaceSliceAlpha ok=true
+caller container slice same: type=callerSliceSamePayload field=CallerSliceSameAlpha ok=true
+caller container map same: type=callerMapSamePayload field=CallerMapSameAlpha ok=true
+caller container unsafe local: type=callerUnsafeLocalPayload field=CallerUnsafeLocalAlpha ok=true
+caller container unsafe helper: type=callerUnsafeHelperPayload field=CallerUnsafeHelperAlpha ok=true
+caller container unsafe generic: type=callerUnsafeGenericPayload field=CallerUnsafeGenericAlpha ok=true
+caller container unsafe indirect: type=callerUnsafeIndirectPayload field=CallerUnsafeIndirectAlpha ok=true
+caller container unsafe slice: type=callerUnsafeSlicePayload field=CallerUnsafeSliceAlpha ok=true
+caller container unsafe field: type=callerUnsafeFieldPayload field=CallerUnsafeFieldAlpha ok=true
+caller container unsafe global: type=callerUnsafeGlobalPayload field=CallerUnsafeGlobalAlpha ok=true
+array value range literal: type=arrayRangeLiteralPayload field=ArrayRangeLiteralAlpha ok=true
+array value range variable: type=arrayRangeVariablePayload field=ArrayRangeVariableAlpha ok=true
+array value range named: type=arrayRangeNamedPayload field=ArrayRangeNamedAlpha ok=true
+array value field range: type=arrayFieldRangePayload field=ArrayFieldRangeAlpha ok=true
+array value param range: type=arrayParamRangePayload field=ArrayParamRangeAlpha ok=true
+array value dep index: type=arrayDepIndexPayload field=ArrayDepIndexAlpha ok=true
+array value dep range: type=arrayDepRangePayload field=ArrayDepRangeAlpha ok=true
+array value copy: type=arrayCopyPayload field=ArrayCopyAlpha ok=true
+array value direct: type=arrayDirectPayload field=ArrayDirectAlpha ok=true
+array value pointer range: type=arrayPointerRangePayload field=ArrayPointerRangeAlpha ok=true
+array value slice index return: type=arraySliceIndexPayload field=ArraySliceIndexAlpha ok=true
+array value slice range return: type=arraySliceRangePayload field=ArraySliceRangeAlpha ok=true
+array value local index return: type=arrayLocalIndexPayload field=ArrayLocalIndexAlpha ok=true
+array value copy slice: type=arraySliceCopyPayload field=ArraySliceCopyAlpha ok=true
+array value dep copy: type=arrayDepCopyPayload field=ArrayDepCopyAlpha ok=true
+array value dep through copy: type=arrayDepThroughPayload field=ArrayDepThroughAlpha ok=true
+array value dep value copy: type=arrayDepValuePayload field=ArrayDepValueAlpha ok=true
+array value dep own copy: type=CopyOwnPayload field=CopyOwnAlpha ok=true
+array value dep ptr array copy: type=arrayDepPtrPayload field=ArrayDepPtrAlpha ok=true
+array value global slice copy: type=arrayGlobalSlicePayload field=ArrayGlobalSliceAlpha ok=true
+array value global array copy: type=arrayGlobalArrayPayload field=ArrayGlobalArrayAlpha ok=true
+hides promoted value: 0 []
+hides promoted pointer: 0 []
+keeps promoted value: 1 [HiddenMethod]
+keeps promoted pointer: 2 [HiddenMethod HiddenPointerMethod]
+hides promoted interface: false
+hidden field name: HiddenMethod
+hides through embedded value: 0 []
+hides through embedded pointer: 1 [HiddenPointerMethod]
+hides own method value: 0 []
+hides own method pointer: 0 []
+hides interface method: 0 []
+hides interface method pointer: 0 []
+keeps own method: 1 [SelfNamed]
+keeps interface method: 1 [SelfIface]
+hides through embedded interface: false
+hides own method interface: false
+hides interface method assertion: false
+embedded field name: HiddenMethod
+own method field name: SelfNamed
+interface field name: SelfIface
+generic hidden: 42 0 GenericHidden payload
+local hidden: 17 0
+escaped tag: hiddenInner true
+embedded record embeddedNamedRecord: true "embeddedNamedRecord"
+embedded record embeddedAliasRecord: true "embeddedAliasRecord"
+embedded record embeddedGenericRecord: true "embeddedGenericRecord"
+embedded record embeddedStdAliasRecord: true "embeddedStdAliasRecord"
+embedded record embeddedPtrRecord: true "embeddedPtrRecord"
+callback same closure: {"CallbackSameClosureAlpha":"same","CallbackSameClosureBeta":1} <nil> true "same"
+callback defer: {"CallbackDeferAlpha":"defer","CallbackDeferBeta":2} <nil> true "defer"
+callback generic: {"CallbackGenericAlpha":"generic","CallbackGenericBeta":1} <nil> true "generic"
+callback same seq: {"CallbackSameSeqAlpha":"same-seq","CallbackSameSeqBeta":2} <nil> true "same-seq"
+callback cross closure: {"CallbackCrossArgAlpha":"closure","CallbackCrossArgBeta":3} <nil> true "closure"
+callback cross named: {"CallbackCrossNamedAlpha":"named","CallbackCrossNamedBeta":4} <nil> true "named"
+callback cross local: {"CallbackLocalAlpha":"local","CallbackLocalBeta":3} <nil> true "local"
+callback cross seq: {"CallbackSeqAlpha":"seq","CallbackSeqBeta":4} <nil> true "seq"
+callback forward: {"CallbackForwardAlpha":"forward","CallbackForwardBeta":5} <nil> true "forward"
+callback box: {"Item":{"CallbackBoxAlpha":"box","CallbackBoxBeta":6},"CallbackBoxOmega":"omega"} <nil> true "omega"
+callback field: {"CallbackFieldAlpha":"field","CallbackFieldBeta":7} <nil> true "field"
+callback map: {"CallbackMapAlpha":"map","CallbackMapBeta":8} <nil> true "map"
+callback slice: {"CallbackSliceAlpha":"slice","CallbackSliceBeta":9} <nil> true "slice"
+slice array direct {"SliceArrayDirectA":"direct-a","SliceArrayDirectB":1} true
+slice array pointer {"SliceArrayPointerA":"pointer-b","SliceArrayPointerB":2} true
+slice array helper {"SliceArrayHelperA":"helper-c","SliceArrayHelperB":3} true
+slice array range {"SliceArrayRangeA":"range-d","SliceArrayRangeB":4} true
+slice array value {"SliceArrayValueA":"value-e","SliceArrayValueB":5} true
+slice array store {"SliceArrayStoreA":"store-f","SliceArrayStoreB":6} true
+slice array closure {"SliceArrayClosureA":"closure-g","SliceArrayClosureB":7} true
+slice array deref {"SliceArrayDerefA":"deref-h","SliceArrayDerefB":8} true
+slice array returned element {"SliceArrayReturnedElementA":"returned-element-k","SliceArrayReturnedElementB":11} true
+slice array returned ptr {"SliceArrayReturnedPtrA":"returned-ptr-l","SliceArrayReturnedPtrB":12} true
+slice array slice control {"SliceArraySliceControlA":"control-slice-i","SliceArraySliceControlB":9} true
+slice array pointer control {"SliceArrayPtrControlA":"control-ptr-j","SliceArrayPtrControlB":10} true
 range defer 2
 range defer 1
 range defer 0

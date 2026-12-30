@@ -16,8 +16,7 @@ import (
 )
 
 func TestRunTool(t *testing.T) {
-	oldCache := sharedCache
-	t.Cleanup(func() { sharedCache = oldCache })
+	restoreOnCleanup(t, &sharedCache)
 	oldLog := log.Writer()
 	t.Cleanup(func() { log.SetOutput(oldLog) })
 	var debugLog bytes.Buffer
@@ -31,9 +30,7 @@ func TestRunTool(t *testing.T) {
 	sharedCache.ListedPackages.set(lpkg.ImportPath, lpkg)
 	original := filepath.Join(dir, "original.go")
 	originalSource := "package p\ntype OriginalType struct{}\nfunc f() {}\n"
-	if err := os.WriteFile(original, []byte(originalSource), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, original, []byte(originalSource), 0o600)
 	name := hashWithPackage(lpkg, "OriginalType")
 	filename := hashWithPackage(lpkg, fmt.Sprintf("original.go:%d", strings.LastIndex(originalSource, "{"))) + ".go"
 	input := filepath.Join(dir, "input.go")
@@ -52,9 +49,7 @@ func TestRunTool(t *testing.T) {
 				reportedFile = "plain.go"
 			}
 			source := fmt.Sprintf("package p\ntype %s struct{}\n//line %s:3\n%s", name, reportedFile, body)
-			if err := os.WriteFile(input, []byte(source), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeTestFile(t, input, []byte(source), 0o600)
 			if mode == "unavailable" {
 				if err := os.Remove(original); err != nil {
 					t.Fatal(err)

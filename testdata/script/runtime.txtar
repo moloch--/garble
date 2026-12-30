@@ -72,17 +72,32 @@ stdin stderr
 exec garble reverse -gcflags=hash/fnv=-m hash/fnv
 stdout -count=6 'can inline .*\.AppendBinary'
 
-# The inliner also discounts encoding/binary's byte-order reads, keyed on the
-# callee's package path and a receiver-qualified method name. Both halves are
-# obfuscated, so the rule loses the discount and costs the same function 31
-# units more than plain Go, which turns an inlinable function into a refused
-# one. The plain build calibrates the probe against the current inliner.
-[amd64] exec go build -gcflags=test/runtimeobfuscation/binaryread=-m ./binaryread
+# The inliner discounts the sync/atomic counter calls that cmd/cover emits in
+# -covermode=atomic builds, keyed on their package path and declaration names.
+# Garble hashes those spellings, so a covered function would cost 28 units more
+# than plain Go and lose its inline verdict. The same probe still exercises the
+# encoding/binary cheap-call rule: losing that discount adds 31 units and also
+# flips the verdict. The plain build calibrates the probe against the current
+# inliner.
+[amd64] exec go build -cover -covermode=atomic -gcflags=test/runtimeobfuscation/binaryread=-m ./binaryread
 [amd64] stderr 'can inline Read'
-[amd64] exec garble build -gcflags=test/runtimeobfuscation/binaryread=-m ./binaryread
+[amd64] exec garble build -cover -covermode=atomic -gcflags=test/runtimeobfuscation/binaryread=-m ./binaryread
 [amd64] stdin stderr
-[amd64] exec garble reverse -gcflags=test/runtimeobfuscation/binaryread=-m ./binaryread
+[amd64] exec garble reverse -cover -covermode=atomic -gcflags=test/runtimeobfuscation/binaryread=-m ./binaryread
 [amd64] stdout 'can inline Read'
+
+# The inliner recognizes exit calls by comparing a callee's package path and
+# declaration name against plaintext os.Exit and runtime.throw. Garble hashes
+# both halves, so a helper whose body is only os.Exit must still be marked as
+# never returning, and calls to it on a panic path must be demoted above the
+# 80-unit inlining budget. The plain build calibrates the property and callsite
+# flags. dumpinlfuncprops enables the same inlheur code as newinliner.
+exec go build -gcflags=test/runtimeobfuscation/exitcall=-d=dumpinlfuncprops=$WORK/plain.props ./exitcall
+exec garble build -gcflags=test/runtimeobfuscation/exitcall=-d=dumpinlfuncprops=$WORK/garble.props ./exitcall
+grep '^// Flags FuncPropNeverReturns$' $WORK/plain.props
+grep '^// Flags FuncPropNeverReturns$' $WORK/garble.props
+grep 'flagstr "CallSiteOnPanicPath" flagval 2 score 100 mask 1 maskstr "panicPathAdj"' $WORK/plain.props
+grep 'flagstr "CallSiteOnPanicPath" flagval 2 score 100 mask 1 maskstr "panicPathAdj"' $WORK/garble.props
 
 # Recognizing the obfuscated runtime.newobject without also translating the
 # package-path check in computeZeroMap crashes the compiler when building the
@@ -229,6 +244,26 @@ func Read(b []byte) (uint32, bool) {
 		return v, true
 	}
 	return v, false
+}
+-- exitcall/exitcall.go --
+package exitcall
+
+import "os"
+
+// die never returns, so the inliner marks it and demotes calls on a panic path.
+func die() { os.Exit(1) }
+
+func Stop(v int) {
+	if v < 0 {
+		die()
+	}
+}
+
+func Pair(a, b bool) bool {
+	if a {
+		die()
+	}
+	return b
 }
 -- panic/main.go --
 package main

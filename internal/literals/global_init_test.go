@@ -1,11 +1,9 @@
 package literals
 
 import (
-	"bytes"
 	"fmt"
 	"go/ast"
 	"go/parser"
-	"go/printer"
 	"go/token"
 	"go/types"
 	"math/rand"
@@ -212,14 +210,14 @@ func generic[S ~string]() {}
 			expr := namedTypeExpr(file, info, tc.typ)
 			if tc.want == "" {
 				if expr != nil {
-					t.Fatalf("got %s, want no spelling", spell(t, fset, expr))
+					t.Fatalf("got %s, want no spelling", printNode(t, fset, expr))
 				}
 				return
 			}
 			if expr == nil {
 				t.Fatalf("no spelling, want %s", tc.want)
 			}
-			if got := spell(t, fset, expr); got != tc.want {
+			if got := printNode(t, fset, expr); got != tc.want {
 				t.Fatalf("got %s, want %s", got, tc.want)
 			}
 			ast.Inspect(expr, func(n ast.Node) bool {
@@ -232,16 +230,6 @@ func generic[S ~string]() {}
 			})
 		})
 	}
-}
-
-// spell prints a generated type expression without line breaks.
-func spell(t *testing.T, fset *token.FileSet, expr ast.Expr) string {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := printer.Fprint(&buf, fset, expr); err != nil {
-		t.Fatal(err)
-	}
-	return buf.String()
 }
 
 func TestGlobalLiteralProxyOwnership(t *testing.T) {
@@ -294,7 +282,8 @@ var unknown = indirect("must retain an indirect constructor")
 func effect() string { return "a user call is not pure" }
 `, long, long), 0, info)
 			useObfuscator(t, file.Name.Name, obf)
-			file, inits := ObfuscateWithGlobalInits(rand.New(rand.NewSource(1)), file, info, nil, nil, nil, func(r *rand.Rand, base string) string { return fmt.Sprintf("hidden_%s_%x", base, r.Uint64()) })
+			file, roots, inits := ObfuscateWithGlobalInits(rand.New(rand.NewSource(1)), file, info, nil, nil, nil, func(r *rand.Rand, base string) string { return fmt.Sprintf("hidden_%s_%x", base, r.Uint64()) })
+			InsertRoots(file, roots)
 			want := []string{"late", "scalarDead", "scalarLive", "dead", "live", "oversized", "deadMap", "liveMap", "constructor"}
 			if len(inits) != len(want) {
 				t.Fatalf("unexpected certificates: %v", inits)

@@ -4,6 +4,8 @@
 package main
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -18,6 +20,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -43,12 +46,18 @@ func TestMain(m *testing.M) {
 	if os.Getenv("GORACE") == "" {
 		os.Setenv("GORACE", "atexit_sleep_ms=10")
 	}
-	if os.Getenv("RUN_GARBLE_MAIN") == "true" {
+	runGarble := func() {
+		if pairs := os.Getenv("GARBLE_TEST_EXPORT_PLATFORMS"); pairs != "" {
+			exportPlatformsForTest = strings.Fields(pairs)
+		}
 		main()
+	}
+	if os.Getenv("RUN_GARBLE_MAIN") == "true" {
+		runGarble()
 		return
 	}
 	testscript.Main(garbleMain{m}, map[string]func(){
-		"garble":      main,
+		"garble":      runGarble,
 		"fipscorrupt": corruptFIPSChecksum,
 		"buildid": func() {
 			if len(os.Args) != 2 {
@@ -93,6 +102,12 @@ func TestScript(t *testing.T) {
 	hostCacheDir, err := os.UserCacheDir()
 	qt.Assert(t, qt.IsNil(err))
 
+	// All scripts use the same host Go environment.
+	out, err := exec.Command("go", "env", "-json", "GOMODCACHE", "CGO_ENABLED").Output()
+	qt.Assert(t, qt.IsNil(err))
+	var host struct{ GOMODCACHE, CGO_ENABLED string }
+	qt.Assert(t, qt.IsNil(json.Unmarshal(out, &host)))
+
 	p := testscript.Params{
 		Dir: filepath.Join("testdata", "script"),
 		Setup: func(env *testscript.Env) error {
@@ -100,11 +115,7 @@ func TestScript(t *testing.T) {
 			env.Setenv("GOPROXY", proxyURL)
 
 			// gotoolchain.txtar is one test which wants to reuse GOMODCACHE.
-			out, err := exec.Command("go", "env", "GOMODCACHE").Output()
-			if err != nil {
-				return err
-			}
-			env.Setenv("HOST_GOMODCACHE", strings.TrimSpace(string(out)))
+			env.Setenv("HOST_GOMODCACHE", host.GOMODCACHE)
 
 			// We use our own GOPROXY above, so avoid using sum.golang.org,
 			// as we would fail to update any go.sum file in the testscripts.
@@ -139,21 +150,19 @@ func TestScript(t *testing.T) {
 		},
 		// TODO: this condition should probably be supported by gotooltest
 		Condition: func(cond string) (bool, error) {
+			if target, ok := strings.CutPrefix(cond, "host:"); ok {
+				return target == runtime.GOOS+"/"+runtime.GOARCH, nil
+			}
 			switch cond {
 			case "qemu-riscv64":
 				_, err := exec.LookPath("qemu-riscv64")
 				return err == nil, nil
 			case "cgo":
-				out, err := exec.Command("go", "env", "CGO_ENABLED").Output()
-				if err != nil {
-					return false, err
-				}
-				result := strings.TrimSpace(string(out))
-				switch result {
+				switch host.CGO_ENABLED {
 				case "0", "1":
-					return result == "1", nil
+					return host.CGO_ENABLED == "1", nil
 				default:
-					return false, fmt.Errorf("unknown CGO_ENABLED: %q", result)
+					return false, fmt.Errorf("unknown CGO_ENABLED: %q", host.CGO_ENABLED)
 				}
 			}
 			return false, fmt.Errorf("unknown condition")
@@ -161,6 +170,7 @@ func TestScript(t *testing.T) {
 		Cmds: map[string]func(ts *testscript.TestScript, neg bool, args []string){
 			"sleep":             sleep,
 			"cache-build":       cacheBuild,
+			"stock-pclntab":     stockPCLNTab,
 			"binsubstr":         binsubstr,
 			"bincmp":            bincmp,
 			"generate-literals": generateLiterals,
@@ -206,6 +216,30 @@ func sleep(ts *testscript.TestScript, neg bool, args []string) {
 		ts.Fatalf("%v", err)
 	}
 	time.Sleep(d)
+}
+
+// Look for the stock Go 1.20+ pcHeader without linking to runtime internals.
+// Include the padding, instruction quantum and pointer size to avoid matching
+// unrelated occurrences of the magic number.
+func stockPCLNTab(ts *testscript.TestScript, neg bool, args []string) {
+	if len(args) != 1 {
+		ts.Fatalf("usage: stock-pclntab file")
+	}
+	data := ts.ReadFile(args[0])
+	var header [8]byte
+	binary.NativeEndian.PutUint32(header[:], 0xfffffff1)
+	header[7] = strconv.IntSize / 8
+	found := false
+	for _, quantum := range []byte{1, 2, 4} {
+		header[6] = quantum
+		if strings.Contains(data, string(header[:])) {
+			found = true
+			break
+		}
+	}
+	if found == neg {
+		ts.Fatalf("stock pclntab header in %s: found %t", args[0], found)
+	}
 }
 
 func binsubstr(ts *testscript.TestScript, neg bool, args []string) {
@@ -306,34 +340,24 @@ func generateLiterals(ts *testscript.TestScript, neg bool, args []string) {
 
 	var statements []ast.Stmt
 
+	appendLiteral := func(size int) {
+		buffer := make([]byte, size)
+		testRand.Read(buffer)
+		statements = append(statements, &ast.AssignStmt{
+			Lhs: []ast.Expr{ast.NewIdent("x")},
+			Tok: token.ADD_ASSIGN,
+			Rhs: []ast.Expr{ah.StringLit(string(buffer) + uniqueLitString)},
+		})
+	}
+
 	// 100 literals up to MaxSize, all containing uniqueLitString.
 	for range 100 {
-		randSize := testRand.Intn(literals.MaxSize - len(uniqueLitString) + 1)
-		buffer := make([]byte, randSize)
-		testRand.Read(buffer)
-		statements = append(
-			statements,
-			&ast.AssignStmt{
-				Lhs: []ast.Expr{ast.NewIdent("x")},
-				Tok: token.ADD_ASSIGN,
-				Rhs: []ast.Expr{ah.StringLit(string(buffer) + uniqueLitString)},
-			},
-		)
+		appendLiteral(testRand.Intn(literals.MaxSize - len(uniqueLitString) + 1))
 	}
 
 	// 5 huge literals past MaxSize exercise the bounded-AST decoder.
 	for range 5 {
-		size := literals.MaxSize + 1 + testRand.Intn(128<<10)
-		buffer := make([]byte, size)
-		testRand.Read(buffer)
-		statements = append(
-			statements,
-			&ast.AssignStmt{
-				Lhs: []ast.Expr{ast.NewIdent("x")},
-				Tok: token.ADD_ASSIGN,
-				Rhs: []ast.Expr{ah.StringLit(string(buffer) + uniqueLitString)},
-			},
-		)
+		appendLiteral(literals.MaxSize + 1 + testRand.Intn(128<<10))
 	}
 
 	// An `init` function which includes all assignments from above
@@ -430,9 +454,11 @@ func TestSplitFlagsFromFiles(t *testing.T) {
 		for _, path := range []string{"./backing.txt", backing} {
 			flags := []string{"-p", "package.go", "-trimpath", backing + "=>original" + ext + ";unused=>", "-pack"}
 			args := append(slices.Clone(flags), "normal"+ext, path)
-			gotFlags, gotPaths := splitFlagsFromFiles(args, ext)
+			gotFlags, gotPaths, listed := splitFlagsFromFiles(args, ext)
 			qt.Assert(t, qt.DeepEquals(gotFlags, flags))
 			qt.Assert(t, qt.DeepEquals(gotPaths, []string{"normal" + ext, path}))
+			qt.Assert(t, qt.Equals(listedBasename(listed, path), "original"+ext))
+			qt.Assert(t, qt.Equals(listedBasename(listed, "normal"+ext), "normal"+ext))
 		}
 	}
 }
@@ -504,7 +530,7 @@ func TestSplitFlagsFromArgs(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			flags, args := splitFlagsFromArgs(test.args)
+			flags, args := splitFlagsFromArgs(test.args, booleanFlags)
 			got := [2][]string{flags, args}
 
 			qt.Assert(t, qt.DeepEquals(got, test.want))
@@ -536,7 +562,7 @@ func TestTestBooleanFlags(t *testing.T) {
 	for _, name := range []string{"artifacts", "benchmem", "failfast", "fullpath", "short", "v"} {
 		for _, prefix := range []string{"-", "-test.", "--test."} {
 			arg := prefix + name
-			flags, args := splitFlagsFromArgs([]string{arg, "pkg"})
+			flags, args := splitFlagsFromArgs([]string{arg, "pkg"}, booleanFlags)
 			qt.Assert(t, qt.DeepEquals(flags, []string{arg}))
 			qt.Assert(t, qt.DeepEquals(args, []string{"pkg"}))
 			forwarded, _ := filterForwardBuildFlags([]string{arg, "-tags", "tag"})
@@ -584,6 +610,46 @@ func TestFilterForwardBuildFlags(t *testing.T) {
 			t.Parallel()
 			got, _ := filterForwardBuildFlags(test.flags)
 			qt.Assert(t, qt.DeepEquals(got, test.want))
+		})
+	}
+}
+
+func TestCoverFlagDetection(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		flags []string
+		want  bool
+	}{
+		{"Cover", []string{"-cover"}, true},
+		{"CoverModeValue", []string{"-covermode=atomic"}, true},
+		{"CoverPkg", []string{"-coverpkg", "./..."}, true},
+		{"CoverFlagBesideTagValue", []string{"-tags", "covermode", "-cover"}, true},
+		{"TagValueCover", []string{"-tags", "cover"}, false},
+		{"TagValueCoverMode", []string{"-tags", "covermode"}, false},
+		{"TagValueCoverPkg", []string{"-tags", "coverpkg"}, false},
+		{"TagEqualsCoverMode", []string{"-tags=covermode"}, false},
+		{"TagList", []string{"-tags", "covermode,extra"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			qt.Assert(t, qt.Equals(hasCoverBuildFlag(test.flags), test.want))
+		})
+	}
+	for _, test := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"CoverProfile", []string{"-coverprofile=out"}, true},
+		{"CoverProfileSpace", []string{"-coverprofile", "out"}, true},
+		{"TestCoverProfile", []string{"--test.coverprofile=out"}, true},
+		{"RunValue", []string{"-run", "coverprofile"}, false},
+		{"PackageName", []string{"coverprofile"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			qt.Assert(t, qt.Equals(hasCoverProfileFlag(test.args), test.want))
 		})
 	}
 }
@@ -698,6 +764,94 @@ func TestTranslatedNameCheckSymbols(t *testing.T) {
 	if isToolchainNameDependency("internal/abi", "NoEscape") ||
 		!slices.Contains(mappedToolchainSymbols["internal/abi"], "NoEscape") {
 		t.Error("internal/abi.NoEscape must use the translated symbol map for cheap-call recognition")
+	}
+	if isToolchainNameDependency("internal/cpu", "X86") ||
+		!slices.Contains(mappedToolchainSymbols["internal/cpu"], "X86") {
+		t.Error("internal/cpu.X86 must use the translated symbol map for cpufeatures guard recognition")
+	}
+}
+
+// The patched linker translates a linkname reference back to its original
+// name before consulting cmd/link's blockedLinknames allowlist. Every entry in
+// that allowlist therefore needs a symbol-map declaration, or a reference from
+// a disallowed package misses the allowlist and the push allowance lets it
+// through. The allowlist also names the packages allowed to refer to each
+// symbol, so every allowed referrer path needs a package-path-map entry or an
+// obfuscated referrer is rejected.
+func TestBlockedLinknameTableMatchesPinnedToolchain(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(strings.TrimSpace(string(out)), "src", "cmd", "link", "internal", "loader", "loader.go")
+	file, err := parser.ParseFile(token.NewFileSet(), source, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	checkedReferrers := 0
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			valueSpec, ok := spec.(*ast.ValueSpec)
+			if !ok || len(valueSpec.Names) != 1 || valueSpec.Names[0].Name != "blockedLinknames" || len(valueSpec.Values) != 1 {
+				continue
+			}
+			composite, ok := valueSpec.Values[0].(*ast.CompositeLit)
+			if !ok {
+				t.Fatal("blockedLinknames is not a composite literal")
+			}
+			for _, elt := range composite.Elts {
+				entry, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					t.Fatal("blockedLinknames entry is not a key-value pair")
+				}
+				refs, ok := entry.Value.(*ast.CompositeLit)
+				if !ok {
+					t.Fatal("blockedLinknames referrer list is not a composite literal")
+				}
+				for _, refElt := range refs.Elts {
+					refLiteral, ok := refElt.(*ast.BasicLit)
+					if !ok || refLiteral.Kind != token.STRING {
+						t.Fatal("blockedLinknames referrer is not a string literal")
+					}
+					referrer, err := strconv.Unquote(refLiteral.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Contains(blockedLinknameReferrers, referrer) {
+						t.Errorf("blockedLinknameReferrers is missing %s", referrer)
+					}
+					checkedReferrers++
+				}
+				literal, ok := entry.Key.(*ast.BasicLit)
+				if !ok || literal.Kind != token.STRING {
+					t.Fatal("blockedLinknames key is not a string literal")
+				}
+				name, err := strconv.Unquote(literal.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dot := strings.LastIndexByte(name, '.')
+				if dot < 1 || dot == len(name)-1 {
+					continue // linker pseudo-symbol, not a package declaration
+				}
+				pkgPath, declName := name[:dot], name[dot+1:]
+				if !slices.Contains(blockedLinknameSymbols[pkgPath], declName) {
+					t.Errorf("blockedLinknameSymbols is missing %s.%s", pkgPath, declName)
+				}
+				checked++
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no blockedLinknames entries found in pinned toolchain")
+	}
+	if checkedReferrers == 0 {
+		t.Fatal("no blockedLinknames referrers found in pinned toolchain")
 	}
 }
 

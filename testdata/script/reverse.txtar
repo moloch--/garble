@@ -29,14 +29,16 @@ cmp stdout reverse.stdout
 [!windows] ! grepfiles ${TMPDIR} 'garble|importcfg|cache\.gob|\.go'
 
 # Test-only sources are compiled into test variants, not the ordinary package.
-# Compare frame output without verbose per-test elapsed times.
+# Compare frame output without verbose per-test elapsed times. The literal
+# mode covers a decoded multi-line literal before a panic in the same
+# statement; the default test path is still covered by case/onlytest.
 go test -c -trimpath -o plain-test$exe .
 exec ./plain-test$exe -test.run=TestReverse
 cp stdout test.expected
-exec garble test -c -o obfuscated-test$exe .
+exec garble -literals test -c -o obfuscated-test$exe .
 exec ./obfuscated-test$exe -test.run=TestReverse
 stdin stdout
-exec garble reverse -test .
+exec garble -literals reverse -test .
 cmp stdout test.expected
 
 # A package whose sources are all test files is compiled into a test variant,
@@ -93,13 +95,13 @@ stdout 'goroutine_site\.go:5\b'
 # initializer's own.
 go build -trimpath -o initpanic-plain$exe ./case/initpanic
 ! exec ./initpanic-plain$exe
-stderr 'initpanic\.go:9\b'
+stderr 'initpanic\.go:18\b'
 exec garble -literals build -o initpanic-obfuscated$exe ./case/initpanic
 ! exec ./initpanic-obfuscated$exe
 cp stderr initpanic-obfuscated.stderr
 stdin initpanic-obfuscated.stderr
 exec garble -literals reverse ./case/initpanic
-stdout 'initpanic\.go:9\b'
+stdout 'initpanic\.go:18\b'
 ! stdout '\?\?:'
 
 # Ensure that we can still reverse with -literals.
@@ -180,6 +182,111 @@ func TestReverseTestFile(t *testing.T) {
 	_, file, line, ok := runtime.Caller(0)
 	fmt.Printf("test frame: %s:%d:%t\n", file, line, ok)
 }
+
+// A decoded multi-line literal before a panic in the same test statement must
+// still report plain Go's line after reverse.
+func TestReverseLiteralLinePanic(t *testing.T) {
+	pc, _, _, _ := runtime.Caller(0)
+	entry := runtime.FuncForPC(pc).Entry()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("missing test literal line panic")
+		}
+		var pcs [32]uintptr
+		frames := runtime.CallersFrames(pcs[:runtime.Callers(0, pcs[:])])
+		for {
+			frame, more := frames.Next()
+			if frame.Entry == entry {
+				fmt.Printf("test literal line panic: %s:%d\n", frame.File, frame.Line)
+				return
+			}
+			if !more {
+				t.Fatal("missing test literal line panic frame")
+			}
+		}
+	}()
+	_ = any(literalTake(`line1
+line2
+line3
+line4
+line5
+line6
+line7
+line8`, 1)).(string)
+}
+
+// A selector whose receiver contains a decoded multi-line literal is positioned
+// at its dot token, which must still report plain Go's line after reverse.
+func TestReverseLiteralSelectorPanic(t *testing.T) {
+	pc, _, _, _ := runtime.Caller(0)
+	entry := runtime.FuncForPC(pc).Entry()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("missing test literal selector panic")
+		}
+		var pcs [32]uintptr
+		frames := runtime.CallersFrames(pcs[:runtime.Callers(0, pcs[:])])
+		for {
+			frame, more := frames.Next()
+			if frame.Entry == entry {
+				fmt.Printf("test literal selector panic: %s:%d\n", frame.File, frame.Line)
+				return
+			}
+			if !more {
+				t.Fatal("missing test literal selector panic frame")
+			}
+		}
+	}()
+	_ = testSelectorPtr(`line1
+line2
+line3
+line4
+line5
+line6`).Field
+}
+
+type testSelectorTarget struct {
+	Field int
+}
+
+func testSelectorPtr(s string) *testSelectorTarget {
+	if len(s) > 0 {
+		return nil
+	}
+	return &testSelectorTarget{}
+}
+
+// A selector split after its dot whose receiver contains a decoded multi-line
+// literal still reports plain Go's dot line after reverse.
+func TestReverseLiteralSplitSelectorPanic(t *testing.T) {
+	pc, _, _, _ := runtime.Caller(0)
+	entry := runtime.FuncForPC(pc).Entry()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("missing test literal split selector panic")
+		}
+		var pcs [32]uintptr
+		frames := runtime.CallersFrames(pcs[:runtime.Callers(0, pcs[:])])
+		for {
+			frame, more := frames.Next()
+			if frame.Entry == entry {
+				fmt.Printf("test literal split selector panic: %s:%d\n", frame.File, frame.Line)
+				return
+			}
+			if !more {
+				t.Fatal("missing test literal split selector panic frame")
+			}
+		}
+	}()
+	_ = testSelectorPtr(`line1
+line2
+line3
+line4
+line5
+line6`).
+		Field
+}
+
 -- reverse_external_test.go --
 package main_test
 
@@ -386,39 +493,122 @@ func CallerFuncName() string {
 -- statement_site.go --
 package main
 
-import (
-	"runtime"
-	"strconv"
-)
-
 var buf [1]byte
 
 var idx = 7
 
 //go:noinline
 func statementPanic() {
-	pc, _, _, _ := runtime.Caller(0)
-	entry := runtime.FuncForPC(pc).Entry()
-	defer func() {
-		if recover() == nil {
-			panic("missing bounds panic")
-		}
-		var pcs [32]uintptr
-		frames := runtime.CallersFrames(pcs[:runtime.Callers(0, pcs[:])])
-		for {
-			frame, more := frames.Next()
-			if frame.Entry == entry {
-				println("statement panic:", frame.File+":"+strconv.Itoa(frame.Line))
-				return
-			}
-			if !more {
-				panic("missing statement panic frame")
-			}
-		}
-	}()
+	defer recoverProbe("statement panic", "missing bounds panic", "missing statement panic frame", panicEntry())
 	// A runtime-raised panic must not inherit the preceding call's line.
 	println("before statement panic")
 	_ = buf[idx]
+}
+
+var lineValues = []int{0, 1, 2, 4}
+
+func literalTake(s string, i int) int { return len(s) + i }
+
+// A decoded multi-line literal compresses the printed statement, so the
+// bounds check after it must still report plain Go's line.
+//
+//go:noinline
+func literalLinePanic() {
+	defer recoverProbe("literal line panic", "missing literal line panic", "missing literal line panic frame", panicEntry())
+	_ = literalTake(`line1
+line2
+line3
+line4
+line5
+line6
+line7
+line8`, lineValues[9])
+}
+
+var sendChans = map[string]chan int{`send1
+send2
+send3
+send4
+send5
+send6`: closedSendChan()}
+
+func closedSendChan() chan int {
+	ch := make(chan int)
+	close(ch)
+	return ch
+}
+
+// The compiler positions a send at its arrow token, which follows a decoded
+// multi-line literal in the same statement and so needs a marker of its own.
+//
+//go:noinline
+func literalSendPanic() {
+	defer recoverProbe("literal send panic", "missing literal send panic", "missing literal send panic frame", panicEntry())
+	sendChans[`send1
+send2
+send3
+send4
+send5
+send6`] <- 1
+}
+
+// The one-line string control keeps the statement on one line in every mode.
+//
+//go:noinline
+func oneLineStringControl() {
+	defer recoverProbe("one-line string control", "missing one-line control panic", "missing one-line control frame", panicEntry())
+	_ = literalTake("one-line literal", lineValues[9])
+}
+
+type literalSelectorTarget struct {
+	Field int
+}
+
+func literalSelectorPtr(s string) *literalSelectorTarget {
+	if len(s) > 0 {
+		return nil
+	}
+	return &literalSelectorTarget{}
+}
+
+// The compiler positions a selector at its dot token, which follows a decoded
+// multi-line literal in the receiver and so needs a marker of its own.
+//
+//go:noinline
+func literalSelectorPanic() {
+	defer recoverProbe("literal selector panic", "missing literal selector panic", "missing literal selector panic frame", panicEntry())
+	_ = literalSelectorPtr(`sel1
+sel2
+sel3
+sel4
+sel5
+sel6`).Field
+}
+
+// A selector split after its dot whose receiver contains a decoded
+// multi-line literal is still positioned at the dot line.
+//
+//go:noinline
+func literalSplitSelectorPanic() {
+	defer recoverProbe("literal split selector panic", "missing literal split selector panic", "missing literal split selector panic frame", panicEntry())
+	_ = literalSelectorPtr(`split1
+split2
+split3
+split4
+split5
+split6`).
+		Field
+}
+
+// A failed type assertion is positioned at its dot token, which stays on the
+// receiver's line even when the opening parenthesis is on a later line.
+//
+//go:noinline
+func splitAssertionPanic() {
+	defer recoverProbe("split assertion panic", "missing split assertion panic", "missing split assertion panic frame", panicEntry())
+	var value any = "wrong"
+	_ = value. /* split after dot */
+		(int)
 }
 
 -- flatten_sites.go --
@@ -434,17 +624,21 @@ import (
 // panicking expression rather than at the start of its statement. Those
 // positions must still reverse, or the frame keeps a hashed file name.
 
-// flattenEntry returns the entry PC of the calling function, which the
-// conversion keeps.
-func flattenEntry() uintptr {
+// panicEntry returns the entry PC of the calling probe function.
+func panicEntry() uintptr {
 	pc, _, _, _ := runtime.Caller(1)
 	return runtime.FuncForPC(pc).Entry()
 }
 
-func recoverFlattenedPanic(label string, entry uintptr) {
+// recoverProbe recovers the panic of a deferred probe and prints its frame.
+func recoverProbe(label, missingPanic, missingFrame string, entry uintptr) {
 	if recover() == nil {
-		panic("missing flattened panic")
+		panic(missingPanic)
 	}
+	printPanicFrame(label, entry, missingFrame)
+}
+
+func printPanicFrame(label string, entry uintptr, missingFrame string) {
 	var pcs [32]uintptr
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(0, pcs[:])])
 	for {
@@ -454,28 +648,28 @@ func recoverFlattenedPanic(label string, entry uintptr) {
 			return
 		}
 		if !more {
-			panic("missing flattened panic frame")
+			panic(missingFrame)
 		}
 	}
 }
 
 //garble:controlflow
 func flattenedDividePanic() {
-	defer recoverFlattenedPanic("flattened divide", flattenEntry())
+	defer recoverProbe("flattened divide", "missing flattened panic", "missing flattened panic frame", panicEntry())
 	zero := 0
 	_ = 7 / zero
 }
 
 //garble:controlflow
 func flattenedAssertPanic() {
-	defer recoverFlattenedPanic("flattened assert", flattenEntry())
+	defer recoverProbe("flattened assert", "missing flattened panic", "missing flattened panic frame", panicEntry())
 	var value any = 1
 	_ = value.(string)
 }
 
 //garble:controlflow
 func flattenedIndexPanic() {
-	defer recoverFlattenedPanic("flattened index", flattenEntry())
+	defer recoverProbe("flattened index", "missing flattened panic", "missing flattened panic frame", panicEntry())
 	values := []int{1, 2, 3}
 	i := 5
 	_ = values[i]
@@ -483,14 +677,14 @@ func flattenedIndexPanic() {
 
 //garble:controlflow
 func flattenedSlicePanic() {
-	defer recoverFlattenedPanic("flattened slice", flattenEntry())
+	defer recoverProbe("flattened slice", "missing flattened panic", "missing flattened panic frame", panicEntry())
 	values := []int{1, 2, 3}
 	_ = values[1:9]
 }
 
 //garble:controlflow
 func flattenedMapPanic() {
-	defer recoverFlattenedPanic("flattened map", flattenEntry())
+	defer recoverProbe("flattened map", "missing flattened panic", "missing flattened panic frame", panicEntry())
 	var m map[string]int
 	m["x"] = 1
 }
@@ -501,7 +695,7 @@ func flattenedMapPanic() {
 //
 //garble:controlflow
 func flattenedFieldPanic() {
-	defer recoverFlattenedPanic("flattened field", flattenEntry())
+	defer recoverProbe("flattened field", "missing flattened panic", "missing flattened panic frame", panicEntry())
 	type inner struct {
 		N int64
 		M int64
@@ -517,6 +711,12 @@ func flattenSites() {
 	flattenedSlicePanic()
 	flattenedMapPanic()
 	flattenedFieldPanic()
+	literalLinePanic()
+	oneLineStringControl()
+	literalSendPanic()
+	literalSelectorPanic()
+	literalSplitSelectorPanic()
+	splitAssertionPanic()
 }
 
 -- case/goroutine/goroutine_site.go --
@@ -547,7 +747,16 @@ import "fmt"
 // removes non-directive comments from the compiled source.
 var xs = []int{1, 2, 3}
 
-var boom = xs[7]
+func take(s string, i int) int { return len(s) + i }
+
+var boom = take(`line1
+line2
+line3
+line4
+line5
+line6
+line7
+line8`, xs[7])
 
 func main() {
 	fmt.Println("unreachable", boom)
@@ -614,14 +823,20 @@ multiline test/main/call_sites.go:16
 multiline test/main/call_sites.go:26
 multiline test/main/call_sites.go:19
 before statement panic
-statement panic: test/main/statement_site.go:35
+statement panic: test/main/statement_site.go:12
 deferred parent: test/main/long_main.go 51
-flattened divide: test/main/flatten_sites.go:42
-flattened assert: test/main/flatten_sites.go:49
-flattened index: test/main/flatten_sites.go:57
-flattened slice: test/main/flatten_sites.go:64
-flattened map: test/main/flatten_sites.go:71
-flattened field: test/main/flatten_sites.go:86
+flattened divide: test/main/flatten_sites.go:46
+flattened assert: test/main/flatten_sites.go:53
+flattened index: test/main/flatten_sites.go:61
+flattened slice: test/main/flatten_sites.go:68
+flattened map: test/main/flatten_sites.go:75
+flattened field: test/main/flatten_sites.go:90
+literal line panic: test/main/statement_site.go:32
+one-line string control: test/main/statement_site.go:67
+literal send panic: test/main/statement_site.go:59
+literal selector panic: test/main/statement_site.go:92
+literal split selector panic: test/main/statement_site.go:106
+split assertion panic: test/main/statement_site.go:117
 -- case/overlay/main.go --
 package main
 

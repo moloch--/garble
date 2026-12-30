@@ -5,27 +5,38 @@
 #   -X=name=value
 #   -X name=value
 #   -X "name=value" (or with single quotes, allows spaces in value)
-env LDFLAGS='-X=main.unexportedVersion=v1.22.33 -X=main.replacedWithEmpty= -X "main.replacedWithSpaces= foo bar " -X=domain.test/main/imported.ExportedUnset=garble_replaced -X=domain.test/main/imported.AnotherUnset=another_replaced -X=main.nonConstant=ignored_value -X=domain.test/missing/path.missingVar=value -X=main.someType=notAVariable -X=main.embeddedDefault=embedded_replaced -X=main.linknamed=linknamed_replaced -X=main.tabLinknamed=tab_replaced -X=main.longVersion=LONGINJECTEDMARKER0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRST'
+env LDFLAGS='-X=main.unexportedVersion=v1.22.33 -X=main.replacedWithEmpty= -X "main.replacedWithSpaces= foo bar " -X=domain.test/main/imported.ExportedUnset=garble_replaced -X=domain.test/main/imported.AnotherUnset=another_replaced -X=main.nonConstant=ignored_value -X=main.foldedVersion=folded_replaced -X=domain.test/missing/path.missingVar=value -X=main.someType=notAVariable -X=main.embeddedDefault=embedded_replaced -X=main.linknamed=linknamed_replaced -X=main.tabLinknamed=tab_replaced -X=main.detachedLinknamed=detached_replaced -X=main.betweenLinknamed=between_replaced -X=main.longVersion=LONGINJECTEDMARKER0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRST'
 
 exec garble build -ldflags=${LDFLAGS}
 exec ./main
 cmp stdout main.stdout
+stderr '^folded_replaced folded_replaced$'
 ! binsubstr main$exe 'domain.test/main' 'unexportedVersion' 'ExportedUnset'
+
+# Boolean linker flags must not consume the argument which follows them.
+exec garble build -ldflags='-w -X main.unexportedVersion=v1.22.33'
+exec ./main
+stdout '^version: "v1.22.33"$'
+exec garble build -ldflags='-extld=unused -s'
 
 [short] stop # no need to verify this with -short
 
 exec garble -tiny -literals -seed=0002deadbeef build -ldflags=${LDFLAGS}
 exec ./main
 cmp stdout main.stdout
+stderr '^folded_replaced folded_replaced$'
+! binsubstr main$exe 'folded_replaced' 'ignored_value'
 ! binsubstr main$exe 'unexportedVersion' 'ExportedUnset'
-! binsubstr main$exe 'v1.22.33' 'garble_replaced' 'original embedded payload' 'LONGINJECTEDMARKER' 'tab_replaced'
+! binsubstr main$exe 'v1.22.33' 'garble_replaced' 'original embedded payload' 'LONGINJECTEDMARKER' 'tab_replaced' 'detached_replaced' 'between_replaced'
 ! binsubstr main$exe 'unchanged_before' 'unchanged_after'
 
 # Default mode also obfuscates the injected strings.
 exec garble -literals -seed=0002deadbeef build -ldflags=${LDFLAGS}
 exec ./main
 cmp stdout main.stdout
-! binsubstr main$exe 'v1.22.33' 'garble_replaced' 'another_replaced' 'ignored_value' 'original embedded payload' 'LONGINJECTEDMARKER' 'tab_replaced'
+stderr '^folded_replaced folded_replaced$'
+! binsubstr main$exe 'folded_replaced' 'ignored_value'
+! binsubstr main$exe 'v1.22.33' 'garble_replaced' 'another_replaced' 'original embedded payload' 'LONGINJECTEDMARKER' 'tab_replaced' 'detached_replaced' 'between_replaced'
 
 # Package-specific flags cannot safely share compiled dependencies.
 ! exec garble -literals build -ldflags=all=${LDFLAGS}
@@ -42,10 +53,11 @@ stdout 'ok'
 env EXPECT_TEST_VARIANT=
 
 # ldflags now affect compilation, so cached builds must use the new value.
-exec garble -tiny -literals -seed=0002deadbeef build -ldflags=${LDFLAGS}' -X main.unexportedVersion=cache_changed_717 -X main.unexportedVersion=cache_final_717'
+exec garble -tiny -literals -seed=0002deadbeef build -ldflags=${LDFLAGS}' -X main.unexportedVersion=cache_changed_717 -X main.unexportedVersion=cache_final_717 -X main.foldedVersion=folded_changed_717'
 exec ./main
 stdout 'version: "cache_final_717"'
-! binsubstr main$exe 'cache_changed_717' 'cache_final_717'
+stderr '^folded_changed_717 folded_changed_717$'
+! binsubstr main$exe 'cache_changed_717' 'cache_final_717' 'folded_changed_717'
 
 # Linker type errors must not disappear when values move to compilation.
 ! exec garble -literals build -ldflags=-X=main.notString=invalid
@@ -79,6 +91,7 @@ env GOFLAGS=
 go build -ldflags=${LDFLAGS}
 exec ./main
 cmp stdout main.stdout
+stderr '^folded_replaced folded_replaced$'
 binsubstr main$exe 'unexportedVersion' 'ExportedUnset' 'v1.22.33' 'garble_replaced'
 -- go.mod --
 module domain.test/main
@@ -123,10 +136,28 @@ var linknamed string
 //go:linkname	tabLinknamed domain.test/main/imported.LinknameTarget
 var tabLinknamed = "tab_default"
 
+// cmd/compile collects a linkname pragma wherever it stands in the file, so
+// a blank line after the directive or the var keyword before its name still
+// replaces the symbol and -X must not be injected into either declaration.
+//go:linkname detachedLinknamed domain.test/main/imported.LinknameDetachedTarget
+
+var detachedLinknamed string
+
+var
+//go:linkname betweenLinknamed domain.test/main/imported.LinknameBetweenTarget
+betweenLinknamed string
+
 var notString = 42
 
 var copiedVersion = unexportedVersion
 var nonConstant = someFunc()
+
+// The compiler can fold this call to static data, so -X applies before
+// other initializers read the variable. Keep the literal below MinSize.
+func foldedFunc() string { return "fdv" }
+
+var foldedVersion = foldedFunc()
+var copiedFolded = foldedVersion
 
 type someType int
 
@@ -136,6 +167,7 @@ const someConst = "untouchable"
 func someFunc() string { return "untouchable" }
 
 func main() {
+	println(foldedVersion, copiedFolded)
 	fmt.Printf("integer: %d\n", notString)
 	fmt.Printf("copied version: %q\n", copiedVersion)
 	fmt.Printf("non-constant initializer: %q\n", nonConstant)
@@ -153,6 +185,8 @@ func main() {
 	fmt.Printf("embedded default: %q\n", embeddedDefault)
 	fmt.Printf("linknamed variable: %q\n", linknamed)
 	fmt.Printf("inert directive variable: %q\n", tabLinknamed)
+	fmt.Printf("detached linknamed variable: %q\n", detachedLinknamed)
+	fmt.Printf("between linknamed variable: %q\n", betweenLinknamed)
 }
 
 -- main_test.go --
@@ -184,6 +218,15 @@ func TestLinkerValues(t *testing.T) {
 	}
 }
 
+// cmd/go adds -X testing.testBinary=1 only to the generated test main's link
+// flags. The -literals transformer must keep the assignment when no
+// compile-time injection exists, or testing.Testing reports false.
+func TestTestingReportsTestBinary(t *testing.T) {
+	if !testing.Testing() {
+		t.Fatal("testing.Testing() == false in a garble test binary")
+	}
+}
+
 -- main_ext_test.go --
 // An external test package gives this module a test variant whose plain path,
 // domain.test/main_test, is not an importable package. Garble must not ask the
@@ -203,6 +246,11 @@ var (
 
 	// LinknameTarget is shared with main's linknamed variable.
 	LinknameTarget string
+
+	// LinknameDetachedTarget and LinknameBetweenTarget are shared with
+	// main's linknamed variables whose directives are not doc comments.
+	LinknameDetachedTarget string
+	LinknameBetweenTarget  string
 
 	otherVar int
 )
@@ -234,3 +282,5 @@ no longer unset: "garble_replaced"
 embedded default: "embedded_replaced"
 linknamed variable: ""
 inert directive variable: "tab_replaced"
+detached linknamed variable: ""
+between linknamed variable: ""

@@ -8,6 +8,18 @@ cmp stderr main.stderr
 # A dependency whose import path ends in _test is obfuscated like any other.
 ! binsubstr main$exe 'SuffixFunc' 'SuffixMethod'
 
+# A //go:linkname pull of a symbol in the linker's blocked allowlist must fail
+# as it does in plain Go, even though the target declaration keeps a
+# one-argument //go:linkname push.
+! exec garble build -o blocked-bin$exe ./blocked
+stderr 'link: main: invalid reference to time.runtimeNow'
+
+# A dependency can linkname symbols of a package which imports it.
+exec garble build -o importer-bin$exe ./importer
+! stderr .
+exec ./importer-bin$exe
+stderr '^setting true hook called$'
+
 [short] stop # no need to verify this with -short
 
 # Both runtime modes must execute the real integrity check and self-tests.
@@ -45,6 +57,10 @@ env GODEBUG=
 go build
 exec ./main
 cmp stderr main.stderr
+
+! exec go build -o blocked-bin$exe ./blocked
+stderr 'link: main: invalid reference to time.runtimeNow'
+
 -- go.mod --
 module test/main
 
@@ -341,6 +357,58 @@ type Suffixer struct{ N int }
 func SuffixFunc() int { return 41 }
 
 func (s *Suffixer) SuffixMethod() int { return s.N + 1 }
+
+-- blocked/main.go --
+package main
+
+import (
+	_ "time"
+	_ "unsafe"
+)
+
+//go:linkname local time.runtimeNow
+func local() (int64, int32, int64)
+
+func main() {
+	sec, _, _ := local()
+	_ = sec
+}
+
+-- importer/main.go --
+package main
+
+import "test/main/importer/setter"
+
+func main() {
+	setter.Setting = true
+	setter.Print()
+}
+
+-- importer/setter/setter.go --
+package setter
+
+import "test/main/importer/getter"
+
+var Setting bool
+
+func hook() string { return "called" }
+
+func Print() { println("setting", getter.Setting(), "hook", getter.Hook()) }
+
+-- importer/getter/getter.go --
+package getter
+
+import _ "unsafe"
+
+//go:linkname setting test/main/importer/setter.Setting
+var setting bool
+
+//go:linkname hook test/main/importer/setter.hook
+func hook() string
+
+func Setting() bool { return setting }
+
+func Hook() string { return hook() }
 
 -- big.chungus/meme/go.mod --
 module test/main

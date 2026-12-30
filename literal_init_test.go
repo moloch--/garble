@@ -137,8 +137,15 @@ func TestLiteralInitConstructorCache(t *testing.T) {
 		ReflectCallEdges:    []reflectCallEdge{{Caller: "wrapper", Callee: "reflect.TypeOf", CallerParam: 1, CalleeParam: 0}},
 		ReflectParamStores:  []reflectParamStore{{Func: "example.com/store.Put", Param: 0, Field: -1, Global: "example.com/store.Index"}},
 		ReflectResultParams: []reflectResultParam{{Func: "example.com/store.Identity", Param: 0, Result: 0}},
+		ReflectContainerStores: []reflectContainerStore{
+			{Func: "example.com/store.Write", Param: 1, Container: 0, Channel: true},
+			{Func: "example.com/store.Write", Param: 1, Container: 0},
+			{Func: "example.com/store.WriteOwn", Param: -1, Container: 0, Names: "hidden\nField\n"},
+		},
+		ReflectCallbacks:    []reflectCallback{{Func: "example.com/store.Invoke", Callback: 1, Path: "0/", Arg: 2, Param: -1, Names: "hidden\nField\n"}},
 		ReflectedObjects:    map[string]bool{"hidden": true},
 		ReflectObjectNames:  map[string]string{"hidden": "original"},
+		MethodNameConstants: map[string]bool{"GenericLookup": true},
 	}
 	data, err := original.MarshalMsg(nil)
 	qt.Assert(t, qt.IsNil(err))
@@ -150,23 +157,29 @@ func TestLiteralInitConstructorCache(t *testing.T) {
 	if !reflect.DeepEqual(original.ReflectObjectNames, loaded.ReflectObjectNames) {
 		t.Fatalf("cache lost the local reflected names: %#v", loaded.ReflectObjectNames)
 	}
-	merged := pkgCache{PureConstructors: map[string]bool{}, ReflectAPIs: map[string]map[int]bool{}, ReflectedObjects: map[string]bool{}}
+	merged := pkgCache{PureConstructors: map[string]bool{}, ReflectAPIs: map[string]map[int]bool{}, ReflectedObjects: map[string]bool{}, MethodNameConstants: map[string]bool{}}
 	merged.CopyFrom(loaded)
 	original.ReflectObjectNames = nil // archive records must not be copied to importers
 	if !reflect.DeepEqual(original, merged) {
 		t.Fatalf("cache lost summaries: %#v", merged)
 	}
 	merged.CopyFrom(pkgCache{
-		PureConstructors:    map[string]bool{"another.Constructor": true},
-		ReflectAPIs:         map[string]map[int]bool{"reflect.TypeOf": {1: true}},
-		ReflectCallEdges:    original.ReflectCallEdges,
-		ReflectParamStores:  append(original.ReflectParamStores, reflectParamStore{Func: "example.com/store.Set", Param: 1, Type: "example.com/store.Box", Field: 0}),
-		ReflectResultParams: original.ReflectResultParams,
+		PureConstructors:       map[string]bool{"another.Constructor": true},
+		ReflectAPIs:            map[string]map[int]bool{"reflect.TypeOf": {1: true}},
+		MethodNameConstants:    map[string]bool{"AnotherLookup": true},
+		ReflectCallEdges:       original.ReflectCallEdges,
+		ReflectParamStores:     append(original.ReflectParamStores, reflectParamStore{Func: "example.com/store.Set", Param: 1, Type: "example.com/store.Box", Field: 0}),
+		ReflectResultParams:    original.ReflectResultParams,
+		ReflectCallbacks:       original.ReflectCallbacks,
+		ReflectContainerStores: append(original.ReflectContainerStores, reflectContainerStore{Func: "example.com/store.Set", Param: 2, Container: 0, Recv: true}),
 	})
 	if !merged.PureConstructors["another.Constructor"] || !merged.ReflectAPIs["reflect.TypeOf"][0] || !merged.ReflectAPIs["reflect.TypeOf"][1] || len(merged.ReflectCallEdges) != 1 {
 		t.Fatalf("cache merge lost constructor or reflection summaries: %#v", merged)
 	}
-	if len(merged.ReflectParamStores) != 2 || len(merged.ReflectResultParams) != 1 {
+	if !merged.MethodNameConstants["GenericLookup"] || !merged.MethodNameConstants["AnotherLookup"] {
+		t.Fatalf("cache merge lost generic method-name constants: %#v", merged.MethodNameConstants)
+	}
+	if len(merged.ReflectParamStores) != 2 || len(merged.ReflectResultParams) != 1 || len(merged.ReflectContainerStores) != 4 || len(merged.ReflectCallbacks) != 1 {
 		t.Fatalf("cache merge duplicated or lost parameter summaries: %#v", merged)
 	}
 }
@@ -185,12 +198,6 @@ func TestLiteralInitLargePackage(t *testing.T) {
 	source.WriteString("var MapLive = map[string]rune{\"live main map key\": 'x'}\nvar MapDead = map[string]rune{\"dead main map key\": 'y'}\n")
 	source.WriteString("const K1 attribute.Key = \"enum key number 1\"\nvar ConstructorLive = K1.String(\"enum value number 1\")\nvar ConstructorDead = K1.String(\"unused enum value number 1\")\n")
 	source.WriteString("func main() { if ConstructorLive.Value.Text != \"enum value number 1\" || imported.ConstructorLive.Value.Text != \"enum value number 1\" || AggregateLive[0] != \"live main aggregate string\" || imported.AggregateLive.Text != \"live imported aggregate string\" || MapLive[\"live main map key\"] != 'x' || imported.MapLive[\"live imported map key\"] != 'y' { panic(\"aggregate init removed\") }; println(Global000000); println(imported.Live) }\n")
-	if err := os.Mkdir(filepath.Join(dir, "imported"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(dir, "attribute"), 0700); err != nil {
-		t.Fatal(err)
-	}
 	for name, data := range map[string]string{
 		"go.mod":               "module example.com/large\n\ngo 1.27\n",
 		"main.go":              source.String(),
@@ -201,9 +208,7 @@ func TestLiteralInitLargePackage(t *testing.T) {
 		if name == "imported/imported.go" {
 			data = strings.Replace(data, "package imported\n", "package imported\nimport \"example.com/large/attribute\"\n", 1) + "const K1 attribute.Key = \"enum key number 1\"\nvar ConstructorLive = K1.String(\"enum value number 1\")\nvar ConstructorDead = K1.String(\"unused enum value number 1\")\n"
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
+		writeTestFileIn(t, dir, name, data)
 	}
 	self, err := os.Executable()
 	qt.Assert(t, qt.IsNil(err))
@@ -241,9 +246,7 @@ func TestLiteralInitManifestCompiler(t *testing.T) {
 	compiler, err := patcher.PatchCompiler("", strings.TrimSpace(string(goroot)), strings.TrimSpace(string(version)), filepath.Join(cache, "garble"), dir)
 	qt.Assert(t, qt.IsNil(err))
 	source := filepath.Join(dir, "case.go")
-	if err := os.WriteFile(source, []byte("package p\nvar value = factory()\n//go:noinline\nfunc factory() string { return \"value\" }\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, source, []byte("package p\nvar value = factory()\n//go:noinline\nfunc factory() string { return \"value\" }\n"), 0600)
 	t.Run("inactive-stock-parity", func(t *testing.T) {
 		toolDir, err := exec.Command("go", "env", "GOTOOLDIR").Output()
 		qt.Assert(t, qt.IsNil(err))
@@ -300,6 +303,7 @@ func TestLiteralInitManifestCompiler(t *testing.T) {
 		{"linkname-single", string(data), ""},
 		{"linknamestd", string(data), ""},
 		{"linknamestd-single", string(data), ""},
+		{"invalid-linker-factory", `{"-X value":"missing"}`, "invalid -X literal factory"},
 		{"mismatched-factory", `{"value":"otherFactory"}`, "invalid certified literal factory"},
 		{"invalid-assignment", `{"value":"factory"}`, "invalid certified literal initializer"},
 		{"malformed", "{bad json", "invalid literal init certificate"},
@@ -312,9 +316,7 @@ func TestLiteralInitManifestCompiler(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(dir, tc.name+".json")
 			if !strings.HasPrefix(tc.name, "unreadable") {
-				if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
-					t.Fatal(err)
-				}
+				writeTestFile(t, path, []byte(tc.data), 0600)
 			}
 			text := "package p\nvar value = factory()\n//go:noinline\nfunc factory() string { return \"value\" }\n"
 			if strings.HasPrefix(tc.name, "aggregate-") {
@@ -337,15 +339,16 @@ func TestLiteralInitManifestCompiler(t *testing.T) {
 				}
 				text = "package p\nimport _ \"unsafe\"\n" + directive + "\nvar value = factory()\n//go:noinline\nfunc factory() string { return \"value\" }\n"
 			}
+			if tc.name == "invalid-linker-factory" {
+				text = "package p\nvar value = folded()\nfunc folded() string { return \"old\" }\n"
+			}
 			if tc.name == "invalid-assignment" {
 				text = "package p\nvar value = factory(1)\n//go:noinline\nfunc factory(n int) string { return \"value\" }\n"
 			}
 			if strings.HasSuffix(tc.name, "-noinit") {
 				text = "package p\n"
 			}
-			if err := os.WriteFile(source, []byte(text), 0600); err != nil {
-				t.Fatal(err)
-			}
+			writeTestFile(t, source, []byte(text), 0600)
 			args := []string{"-S", "-p", "p", "-o", filepath.Join(dir, tc.name+".o")}
 			if strings.HasSuffix(tc.name, "-shared") || tc.name == "darwin-arm64-pic" {
 				args = append(args, "-shared")

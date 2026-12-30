@@ -76,6 +76,25 @@ type funcConverter struct {
 	// constVars caches the quoted form of a constant within one block, so the
 	// same constant is not declared twice in the same scope.
 	constVars map[*ssa.Const]string
+	// hiddenFields maps a value that selects an embedded field the converted
+	// package cannot name to its enclosing struct value.
+	// Go promotes exported fields and methods through such a field, so a
+	// later selector on one of them is written on the enclosing value.
+	hiddenFields         map[ssa.Value]ssa.Value
+	promotedAcrossBlocks map[ssa.Value]bool
+	// structParamAllocs maps an allocation of a struct-core type parameter
+	// to the struct type that stands for it in the generated source. Go
+	// rejects field selectors on a type parameter and on a pointer to one, so
+	// the allocation is written as the core struct instead and converted back
+	// to the type parameter at its loads and whole-value stores.
+	structParamAllocs map[*ssa.Alloc]*types.Struct
+	nextTemp          int
+	// bindingNames maps a declared function-scope name that would shadow a
+	// predeclared identifier or package-level declaration referenced by the
+	// generated body to a fresh name. The generated file is type checked
+	// before obfuscation, so the user scope keeps those names.
+	bindingNames map[string]string
+	nextBinding  int
 }
 
 func Convert(ssaFunc *ssa.Function, cfg *ConverterConfig) (*ast.FuncDecl, error) {
@@ -87,13 +106,46 @@ func Convert(ssaFunc *ssa.Function, cfg *ConverterConfig) (*ast.FuncDecl, error)
 }
 
 func newFuncConverter(cfg *ConverterConfig) *funcConverter {
-	return &funcConverter{
-		importNameResolver:  cfg.ImportNameResolver,
-		tc:                  &TypeConverter{resolver: cfg.ImportNameResolver},
-		namePrefix:          cfg.NamePrefix,
-		valueNameMap:        make(map[ssa.Value]string),
-		ssaValueRemap:       cfg.SsaValueRemap,
-		markerInstrCallback: cfg.MarkerInstrCallback,
+	fc := &funcConverter{
+		importNameResolver:   cfg.ImportNameResolver,
+		namePrefix:           cfg.NamePrefix,
+		valueNameMap:         make(map[ssa.Value]string),
+		hiddenFields:         make(map[ssa.Value]ssa.Value),
+		promotedAcrossBlocks: make(map[ssa.Value]bool),
+		structParamAllocs:    make(map[*ssa.Alloc]*types.Struct),
+		bindingNames:         make(map[string]string),
+		ssaValueRemap:        cfg.SsaValueRemap,
+		markerInstrCallback:  cfg.MarkerInstrCallback,
+	}
+	fc.tc = &TypeConverter{resolver: cfg.ImportNameResolver, renameBinding: fc.bindingName}
+	return fc
+}
+
+// bindingName returns the spelling of a function-scope binding in the
+// generated source. Parameters, named results, receivers, type parameters,
+// closure parameters and free variables keep their user names, and the
+// generated file is type checked before obfuscation, so a name matching a
+// predeclared identifier or a package-level declaration would capture the
+// converter's own reference to it. Such a binding gets a fresh name that the
+// caller's identifier scan keeps disjoint from user and generated names.
+func (fc *funcConverter) bindingName(name string) string {
+	if name == "" || name == "_" {
+		return name
+	}
+	if renamed, ok := fc.bindingNames[name]; ok {
+		return renamed
+	}
+	if types.Universe.Lookup(name) == nil && (fc.pkg == nil || fc.pkg.Scope().Lookup(name) == nil) {
+		return name
+	}
+	for {
+		renamed := fmt.Sprintf("%sdecl%d", fc.namePrefix, fc.nextBinding)
+		fc.nextBinding++
+		if fc.pkg != nil && fc.pkg.Scope().Lookup(renamed) != nil {
+			continue
+		}
+		fc.bindingNames[name] = renamed
+		return renamed
 	}
 }
 
@@ -105,6 +157,20 @@ func (fc *funcConverter) getVarName(val ssa.Value) string {
 	name := fc.namePrefix + strconv.Itoa(len(fc.valueNameMap))
 	fc.valueNameMap[val] = name
 	return name
+}
+
+// freeVarName returns the name a closure writes a free variable under. go/ssa
+// names ordinary captured variables after their source declarations, but
+// range-over-func lowering also captures synthetic cells: the loop's jump
+// state is named jump$N and an explicit return spills its result into an
+// unnamed cell. Neither name is a Go identifier that a closure parameter can
+// declare, so such variables get a generated name, which the converted body
+// uses for its references too.
+func (fc *funcConverter) freeVarName(freeVar *ssa.FreeVar) string {
+	if name := freeVar.Name(); token.IsIdentifier(name) {
+		return fc.bindingName(name)
+	}
+	return fc.getVarName(freeVar)
 }
 
 func (fc *funcConverter) convertSignatureToFuncDecl(name string, signature *types.Signature) (*ast.FuncDecl, error) {
@@ -121,7 +187,7 @@ func (fc *funcConverter) convertSignatureToFuncDecl(name string, signature *type
 		setReceiverPos(recvTypeExpr, recv.Pos())
 		f := &ast.Field{Type: recvTypeExpr}
 		if recvName := recv.Name(); recvName != "" {
-			f.Names = []*ast.Ident{ast.NewIdent(recvName)}
+			f.Names = []*ast.Ident{ast.NewIdent(fc.bindingName(recvName))}
 		}
 		funcDecl.Recv = &ast.FieldList{List: []*ast.Field{f}}
 	}
@@ -271,18 +337,274 @@ func isStringType(typ types.Type) bool {
 	return types.Identical(typ, types.Typ[types.String]) || types.Identical(typ, types.Typ[types.UntypedString])
 }
 
-func getFieldName(tp types.Type, index int) (string, error) {
-	if pt, ok := tp.(*types.Pointer); ok {
-		tp = pt.Elem()
-	}
+func getField(tp types.Type, index int) (*types.Var, error) {
 	tp = types.Unalias(tp)
+	if pt, ok := tp.(*types.Pointer); ok {
+		tp = types.Unalias(pt.Elem())
+	}
 	if named, ok := tp.(*types.Named); ok {
 		tp = named.Underlying()
 	}
-	if stp, ok := tp.(*types.Struct); ok {
-		return stp.Field(index).Name(), nil
+	if param, ok := tp.(*types.TypeParam); ok {
+		if core := structCoreType(param); core != nil {
+			tp = core
+		}
 	}
-	return "", fmt.Errorf("field %d not found in %v", index, tp)
+	if stp, ok := tp.(*types.Struct); ok {
+		return stp.Field(index), nil
+	}
+	return nil, fmt.Errorf("field %d not found in %v", index, tp)
+}
+
+// structCoreType returns the struct type shared by every type in tp's type
+// set, or nil when the types have no single struct core. It walks embedded
+// interfaces like coreSliceType in internal/literals, because a shared
+// constraint can have exponentially many paths from the root.
+func structCoreType(tp *types.TypeParam) *types.Struct {
+	iface, ok := tp.Constraint().Underlying().(*types.Interface)
+	if !ok {
+		return nil
+	}
+	var core *types.Struct
+	consider := func(term types.Type) bool {
+		st, ok := term.Underlying().(*types.Struct)
+		if !ok || core != nil && !types.Identical(core, st) {
+			return false
+		}
+		core = st
+		return true
+	}
+	seen := make(map[*types.Interface]bool)
+	var walk func(*types.Interface) bool
+	walk = func(iface *types.Interface) bool {
+		if seen[iface] {
+			return true
+		}
+		seen[iface] = true
+		for i := 0; i < iface.NumEmbeddeds(); i++ {
+			switch embedded := iface.EmbeddedType(i).(type) {
+			case *types.Union:
+				for j := 0; j < embedded.Len(); j++ {
+					if !consider(embedded.Term(j).Type()) {
+						return false
+					}
+				}
+			default:
+				if embeddedIface, ok := embedded.Underlying().(*types.Interface); ok {
+					if !walk(embeddedIface) {
+						return false
+					}
+					continue
+				}
+				if !consider(embedded) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if !walk(iface) {
+		return nil
+	}
+	return core
+}
+
+// structParamPointer reports whether typ is a pointer to a type parameter with
+// a struct core, returning the type parameter.
+func structParamPointer(typ types.Type) (*types.TypeParam, bool) {
+	ptr, ok := typ.Underlying().(*types.Pointer)
+	if !ok {
+		return nil, false
+	}
+	param, ok := types.Unalias(ptr.Elem()).(*types.TypeParam)
+	if !ok || structCoreType(param) == nil {
+		return nil, false
+	}
+	return param, true
+}
+
+func (fc *funcConverter) structParamAlloc(val ssa.Value) *types.Struct {
+	alloc, ok := val.(*ssa.Alloc)
+	if !ok {
+		return nil
+	}
+	return fc.structParamAllocs[alloc]
+}
+
+func (fc *funcConverter) isStructParamAlloc(val ssa.Value) bool {
+	return fc.structParamAlloc(val) != nil
+}
+
+// materializeStructParamPtr returns a *T pointer with the represented value.
+// A composite literal returned by address has no other observer of its
+// allocation, so copying the core struct into a fresh T preserves behavior.
+func (fc *funcConverter) materializeStructParamPtr(alloc *ssa.Alloc) (ast.Expr, []ast.Stmt, error) {
+	baseExpr, err := fc.convertSsaValue(alloc)
+	if err != nil {
+		return nil, nil, err
+	}
+	elemType := alloc.Type().Underlying().(*types.Pointer).Elem()
+	elemExpr, err := fc.tc.Convert(elemType)
+	if err != nil {
+		return nil, nil, err
+	}
+	castExpr, err := fc.castCallExpr(elemType, &ast.StarExpr{X: baseExpr})
+	if err != nil {
+		return nil, nil, err
+	}
+	name := fmt.Sprintf("%sptr%d", fc.namePrefix, fc.nextTemp)
+	fc.nextTemp++
+	stmts := []ast.Stmt{
+		&ast.AssignStmt{
+			Lhs: []ast.Expr{ast.NewIdent(name)},
+			Tok: token.DEFINE,
+			Rhs: []ast.Expr{ah.CallExprByName("new", elemExpr)},
+		},
+		ah.AssignStmt(&ast.StarExpr{X: ast.NewIdent(name)}, castExpr),
+	}
+	return ast.NewIdent(name), stmts, nil
+}
+
+func (fc *funcConverter) structParamAllocUses(alloc *ssa.Alloc) bool {
+	refs := alloc.Referrers()
+	if refs == nil {
+		return true
+	}
+	for _, ref := range *refs {
+		switch ref := ref.(type) {
+		case *ssa.DebugRef:
+		case *ssa.FieldAddr:
+			if ref.X != alloc {
+				return false
+			}
+		case *ssa.Field:
+			if ref.X != alloc {
+				return false
+			}
+		case *ssa.UnOp:
+			if ref.Op != token.MUL || ref.X != alloc {
+				return false
+			}
+		case *ssa.Return:
+		case *ssa.Store:
+			if ref.Addr != alloc {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (fc *funcConverter) structParamCoreWritable(core *types.Struct) bool {
+	for i := range core.NumFields() {
+		field := core.Field(i)
+		if !field.Exported() && field.Pkg() != nil && field.Pkg() != fc.pkg {
+			return false
+		}
+	}
+	return fc.tc.writesExact(core)
+}
+
+// indexStructParamAllocs runs before emitting any block. An allocation of a
+// struct-core type parameter is represented as its core struct, which works
+// only while the allocation's uses are field accesses, loads, whole-value
+// stores and a returned pointer.
+func (fc *funcConverter) indexStructParamAllocs(fn *ssa.Function) {
+	for _, block := range fn.Blocks {
+		for _, instr := range block.Instrs {
+			alloc, ok := instr.(*ssa.Alloc)
+			if !ok {
+				continue
+			}
+			if _, namedResult := fc.namedResultAllocs[alloc]; namedResult {
+				continue
+			}
+			param, ok := structParamPointer(alloc.Type())
+			if !ok {
+				continue
+			}
+			core := structCoreType(param)
+			if !fc.structParamCoreWritable(core) || !fc.structParamAllocUses(alloc) {
+				continue
+			}
+			fc.structParamAllocs[alloc] = core
+		}
+	}
+}
+
+// indexPromotedFields runs before emitting any block. Splitting can put
+// a selector before its receiver in block order, and the promoted selector
+// now uses the enclosing value in place of its immediate SSA operand.
+func (fc *funcConverter) indexPromotedFields(fn *ssa.Function) {
+	for _, block := range fn.Blocks {
+		for _, inst := range block.Instrs {
+			switch v := inst.(type) {
+			case *ssa.Field:
+				fc.indexEmbeddedField(v, v.X, v.Field)
+			case *ssa.FieldAddr:
+				fc.indexEmbeddedField(v, v.X, v.Field)
+			}
+		}
+	}
+	// A temporary that was local to the block of an embedded field load
+	// may now be needed in the block of the final field or method access.
+	for v, base := range fc.hiddenFields {
+		if v.Parent() != fn {
+			continue
+		}
+		for fc.hiddenFields[base] != nil {
+			base = fc.hiddenFields[base]
+		}
+		fc.hiddenFields[v] = base
+		if def, ok := base.(ssa.Instruction); ok && v.Referrers() != nil {
+			for _, ref := range *v.Referrers() {
+				if ref.Block() != def.Block() {
+					fc.promotedAcrossBlocks[base] = true
+				}
+			}
+		}
+	}
+}
+
+func (fc *funcConverter) indexEmbeddedField(v, x ssa.Value, index int) {
+	if _, ok := structParamPointer(x.Type()); ok && fc.structParamAlloc(x) == nil {
+		return
+	}
+	field, err := getField(x.Type(), index)
+	if err != nil || !field.Embedded() || field.Exported() || field.Pkg() == fc.pkg {
+		return
+	}
+	fc.hideEmbeddedPath(v, x)
+}
+
+func (fc *funcConverter) hideEmbeddedPath(v, x ssa.Value) {
+	fc.hiddenFields[v] = x
+	// Loads and the implicit assertion for a bound interface method
+	// are intermediate steps of the same promoted selector.
+	if refs := v.Referrers(); refs != nil {
+		for _, ref := range *refs {
+			switch ref := ref.(type) {
+			case *ssa.UnOp:
+				if ref.Op == token.MUL {
+					fc.hideEmbeddedPath(ref, x)
+				}
+			case *ssa.TypeAssert:
+				if !ref.CommaOk && types.Identical(ref.AssertedType, v.Type()) {
+					fc.hideEmbeddedPath(ref, x)
+				}
+			}
+		}
+	}
+}
+
+// fieldBase skips inaccessible embedded fields in a promoted selector.
+func (fc *funcConverter) fieldBase(val ssa.Value) (ast.Expr, error) {
+	if base := fc.hiddenFields[val]; base != nil {
+		val = base
+	}
+	return fc.convertSsaValue(val)
 }
 
 func (fc *funcConverter) castCallExpr(typ types.Type, valExpr ast.Expr) (*ast.CallExpr, error) {
@@ -348,7 +670,7 @@ func (fc *funcConverter) convertFunction(val *ssa.Function, call *ssa.CallCommon
 	argsOffset := 0
 	if val.Signature.Recv() != nil {
 		if call != nil {
-			recvExpr, err := fc.convertSsaValue(call.Args[0])
+			recvExpr, err := fc.fieldBase(call.Args[0])
 			if err != nil {
 				return nil, 0, err
 			}
@@ -368,22 +690,68 @@ func (fc *funcConverter) convertFunction(val *ssa.Function, call *ssa.CallCommon
 		if val.Signature.Recv() == nil {
 			// For better readability of generated code and to avoid ambiguities,
 			// we explicitly specify generic function types (e.g.
-			// "someFunc[int, string](0, "str")"). A method call cannot be
-			// instantiated and does not need the list: the receiver's type
-			// already determines the type arguments, and indexing a selected
-			// method is invalid Go.
-			indexed := &ast.IndexListExpr{X: funcExpr}
-			for _, typArg := range typeArgs {
-				typeExpr, err := fc.tc.Convert(typArg)
-				if err != nil {
-					return nil, 0, err
-				}
-				indexed.Indices = append(indexed.Indices, typeExpr)
+			// "someFunc[int, string](0, "str")").
+			var err error
+			funcExpr, err = fc.indexWithTypeArgs(funcExpr, typeArgs)
+			if err != nil {
+				return nil, 0, err
 			}
-			funcExpr = indexed
+		} else if call != nil {
+			// Go 1.27 generic methods can instantiate their own type
+			// parameters, so a selected method may need its type arguments
+			// spelled too. They cannot always be inferred from the arguments
+			// (for example when only the result mentions them).
+			var err error
+			funcExpr, err = fc.indexWithTypeArgs(funcExpr, methodTypeArgs(val))
+			if err != nil {
+				return nil, 0, err
+			}
 		}
 	}
 	return funcExpr, argsOffset, nil
+}
+
+// methodTypeArgs returns the method's own type arguments from an SSA method
+// instantiation or wrapper. A direct call instantiation can list receiver type
+// arguments before the method's own while a bound or thunk wrapper carries only
+// the method's own arguments, so the suffix matching the declared method type
+// parameters is the part a source selector has to spell.
+func methodTypeArgs(val *ssa.Function) []types.Type {
+	obj, ok := val.Object().(*types.Func)
+	if !ok || obj == nil {
+		return nil
+	}
+	sig, ok := obj.Type().Underlying().(*types.Signature)
+	if !ok {
+		return nil
+	}
+	params := sig.TypeParams()
+	if params == nil || params.Len() == 0 {
+		return nil
+	}
+	n := params.Len()
+	typeArgs := val.TypeArgs()
+	if len(typeArgs) < n {
+		return nil
+	}
+	return typeArgs[len(typeArgs)-n:]
+}
+
+// indexWithTypeArgs wraps expr in an instantiation index with the converted
+// type arguments, leaving it unchanged when there are none.
+func (fc *funcConverter) indexWithTypeArgs(expr ast.Expr, typeArgs []types.Type) (ast.Expr, error) {
+	if len(typeArgs) == 0 {
+		return expr, nil
+	}
+	indexed := &ast.IndexListExpr{X: expr}
+	for _, typArg := range typeArgs {
+		typeExpr, err := fc.tc.Convert(typArg)
+		if err != nil {
+			return nil, err
+		}
+		indexed.Indices = append(indexed.Indices, typeExpr)
+	}
+	return indexed, nil
 }
 
 func (fc *funcConverter) convertCall(callCommon ssa.CallCommon) (*ast.CallExpr, error) {
@@ -420,7 +788,7 @@ func (fc *funcConverter) convertCall(callCommon ssa.CallCommon) (*ast.CallExpr, 
 			callExpr.Fun = callFunExpr
 		}
 	} else {
-		recvExpr, err := fc.convertSsaValue(callCommon.Value)
+		recvExpr, err := fc.fieldBase(callCommon.Value)
 		if err != nil {
 			return nil, err
 		}
@@ -494,8 +862,10 @@ func (fc *funcConverter) getThunkMethodCall(val *ssa.Function) (ast.Expr, error)
 	if err != nil {
 		return nil, err
 	}
-	trimmedName := ast.NewIdent(strings.TrimSuffix(val.Name(), thunkPrefix))
-	return ah.SelectExpr(&ast.ParenExpr{X: thunkTypeAst}, trimmedName), nil
+	methodName := strings.TrimSuffix(val.Name(), thunkPrefix)
+	methodName, _, _ = strings.Cut(methodName, "[")
+	sel := ah.SelectExpr(&ast.ParenExpr{X: thunkTypeAst}, ast.NewIdent(methodName))
+	return fc.indexWithTypeArgs(sel, methodTypeArgs(val))
 }
 
 func (fc *funcConverter) ssaValue(ssaValue ssa.Value, explicitNil bool) (expr ast.Expr, err error) {
@@ -506,6 +876,9 @@ func (fc *funcConverter) ssaValue(ssaValue ssa.Value, explicitNil bool) (expr as
 			}
 		}
 	}()
+	if _, ok := fc.hiddenFields[ssaValue]; ok {
+		return nil, fmt.Errorf("value %v selects an inaccessible embedded field: %w", ssaValue, ErrUnsupported)
+	}
 
 	switch val := ssaValue.(type) {
 	case *ssa.Builtin:
@@ -563,13 +936,30 @@ func (fc *funcConverter) ssaValue(ssaValue ssa.Value, explicitNil bool) (expr as
 			}
 		}
 
+		if val.Value != nil {
+			if named, ok := types.Unalias(val.Type()).(*types.Named); ok && !fc.tc.Writable(fc.pkg, val.Type()) {
+				obj := named.Obj()
+				if obj.Pkg() != nil && obj.Pkg() != fc.pkg && obj.Parent() == obj.Pkg().Scope() && !obj.Exported() {
+					expr, ok, err := fc.anchoredConstExpr(val.Type(), constExpr)
+					if err != nil {
+						return nil, err
+					}
+					if ok {
+						return expr, nil
+					}
+					return nil, fmt.Errorf("constant of type %s: %w", val.Type(), ErrUnwritableVarType)
+				}
+			}
+		}
 		castExpr, err := fc.tc.Convert(val.Type())
 		if err != nil {
 			return nil, err
 		}
 		return ah.CallExpr(&ast.ParenExpr{X: castExpr}, constExpr), nil
-	case *ssa.Parameter, *ssa.FreeVar:
-		return ast.NewIdent(val.Name()), nil
+	case *ssa.Parameter:
+		return ast.NewIdent(fc.bindingName(val.Name())), nil
+	case *ssa.FreeVar:
+		return ast.NewIdent(fc.freeVarName(val)), nil
 	default:
 		return ast.NewIdent(fc.getVarName(val)), nil
 	}
@@ -813,6 +1203,73 @@ func (fc *funcConverter) constOperand(val ssa.Value) (ast.Expr, error) {
 	return ast.NewIdent(name), nil
 }
 
+// anchoredConstExpr writes a constant whose named type is not writable from
+// the converted file, so converting it through TypeConverter would substitute
+// the emulated interface of an unexported foreign type and change the
+// constant's dynamic type or fail its typecheck. Go has no way to spell an
+// unexported type name, but an exported alias identical to the type, or an
+// exported constant of that exact type in the declaring package, carries the
+// type into the generated expression: the constant's own value is combined
+// with that type without changing it.
+func (fc *funcConverter) anchoredConstExpr(typ types.Type, constExpr ast.Expr) (ast.Expr, bool, error) {
+	if alias := exportedAlias(typ); alias != nil && fc.tc.Writable(fc.pkg, alias) {
+		castExpr, err := fc.tc.Convert(alias)
+		if err != nil {
+			return nil, false, err
+		}
+		return ah.CallExpr(&ast.ParenExpr{X: castExpr}, constExpr), true, nil
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	if !ok {
+		return nil, false, nil
+	}
+	obj := named.Obj()
+	pkg := obj.Pkg()
+	if pkg == nil || obj.Parent() != pkg.Scope() || pkg == fc.pkg {
+		return nil, false, nil
+	}
+	basic, ok := typ.Underlying().(*types.Basic)
+	if !ok {
+		return nil, false, nil
+	}
+	for _, name := range pkg.Scope().Names() {
+		c, ok := pkg.Scope().Lookup(name).(*types.Const)
+		if !ok || !c.Exported() || !types.Identical(c.Type(), typ) {
+			continue
+		}
+		pkgIdent := fc.tc.resolver(pkg)
+		if pkgIdent == nil {
+			return nil, false, nil
+		}
+		anchor := func() ast.Expr {
+			return &ast.SelectorExpr{X: pkgIdent, Sel: ast.NewIdent(name)}
+		}
+		switch {
+		case basic.Info()&types.IsBoolean != 0:
+			// (anchor && !anchor) has the constant type and value false.
+			zero := &ast.BinaryExpr{
+				X:  anchor(),
+				Op: token.LAND,
+				Y:  &ast.UnaryExpr{Op: token.NOT, X: anchor()},
+			}
+			return &ast.BinaryExpr{X: zero, Op: token.LOR, Y: constExpr}, true, nil
+		case basic.Info()&types.IsString != 0:
+			// anchor[:0] has the constant type and value "".
+			zero := &ast.SliceExpr{X: anchor(), High: &ast.BasicLit{Kind: token.INT, Value: "0"}}
+			return &ast.BinaryExpr{X: zero, Op: token.ADD, Y: constExpr}, true, nil
+		default:
+			// anchor*0 has the constant type and value zero.
+			zero := &ast.BinaryExpr{
+				X:  anchor(),
+				Op: token.MUL,
+				Y:  &ast.BasicLit{Kind: token.INT, Value: "0"},
+			}
+			return &ast.BinaryExpr{X: zero, Op: token.ADD, Y: constExpr}, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
 // binOpOperands renders the operands of a binary operation. An operation on two
 // constants would be a constant expression in the generated source, so both
 // operands are quoted in variables to keep it a run-time operation.
@@ -830,7 +1287,10 @@ func (fc *funcConverter) binOpOperands(instr *ssa.BinOp) (ast.Expr, ast.Expr, er
 		}
 		return xExpr, yExpr, nil
 	}
-	xExpr, err := fc.convertSsaValueNonExplicitNil(instr.X)
+	// A constant operand types from the other operand, so the generated source
+	// must leave an untyped constant untyped instead of converting it to the
+	// emulated interface of an unexported foreign named type.
+	xExpr, err := fc.convertAssignable(instr.X)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -839,7 +1299,7 @@ func (fc *funcConverter) binOpOperands(instr *ssa.BinOp) (ast.Expr, ast.Expr, er
 		yExpr, err := fc.convertSsaValue(instr.Y)
 		return xExpr, yExpr, err
 	}
-	yExpr, err := fc.convertSsaValueNonExplicitNil(instr.Y)
+	yExpr, err := fc.convertAssignable(instr.Y)
 	return xExpr, yExpr, err
 }
 
@@ -871,6 +1331,23 @@ func (fc *funcConverter) indexOperand(indexed, index ssa.Value) (ast.Expr, error
 		return fc.constOperand(index)
 	}
 	return fc.convertAssignable(index)
+}
+
+// derefTypeParamPointer dereferences a pointer operand whose element type is a
+// type parameter before indexing or slicing it. Go allows p[i] and p[:] on a
+// concrete pointer-to-array type as shorthand for (*p)[i] and (*p)[:], but not
+// when the element type is a type parameter, even one with an array core type.
+// go/ssa represents an addressable array value of type parameter A as an
+// allocation of type *A, so the generated source has to spell the dereference.
+func derefTypeParamPointer(expr ast.Expr, typ types.Type) ast.Expr {
+	ptr, ok := typ.Underlying().(*types.Pointer)
+	if !ok {
+		return expr
+	}
+	if _, ok := types.Unalias(ptr.Elem()).(*types.TypeParam); !ok {
+		return expr
+	}
+	return &ast.ParenExpr{X: &ast.StarExpr{X: expr}}
 }
 
 // sliceOperand renders a slice bound, quoting a constant bound that the type
@@ -930,9 +1407,9 @@ func (fc *funcConverter) crossBlockVarUses() map[string]VarUses {
 				valUses.MethodSet = true
 				valUses.GenericMethod = true
 				classified = true
-			case useStructural:
+			case useExact:
 				valUses.Concrete = true
-				valUses.Structural = true
+				valUses.Exact = true
 				classified = true
 			case useConcrete:
 				valUses.Concrete = true
@@ -948,7 +1425,7 @@ func (fc *funcConverter) crossBlockVarUses() map[string]VarUses {
 		uses[name] = VarUses{
 			MethodSet:     prev.MethodSet || valUses.MethodSet,
 			Concrete:      prev.Concrete || valUses.Concrete,
-			Structural:    prev.Structural || valUses.Structural,
+			Exact:         prev.Exact || valUses.Exact,
 			GenericMethod: prev.GenericMethod || valUses.GenericMethod,
 		}
 	}
@@ -968,11 +1445,14 @@ const (
 	// useGenericMethod calls a method with type parameters of its own, which no
 	// interface method can declare.
 	useGenericMethod
-	// useStructural needs the value's structure, which the emulated interface
-	// replaces: its length, elements, fields, or the range it spans.
-	useStructural
-	// useConcrete needs the value's own or underlying type, which the
-	// emulated interface replaces.
+	// useExact needs the value's exact type or structure, which the emulated
+	// interface replaces: a typed argument or assignment, an ordered
+	// comparison, arithmetic, a conversion, a condition, a send, a return, its
+	// length, elements, fields or the range it spans.
+	useExact
+	// useConcrete needs the value's own or underlying type in an operation an
+	// interface value also supports, such as comparing it with a value of its
+	// own type or with nil when its type is an interface.
 	useConcrete
 )
 
@@ -996,15 +1476,54 @@ func classifyVarUse(ref ssa.Instruction, val ssa.Value) varUseKind {
 		// restriction as calling one of them, and the underlying type would
 		// additionally change the dynamic type the conversion stores.
 		return useMethodSet
-	case *ssa.ChangeInterface, *ssa.MakeClosure:
+	case *ssa.ChangeInterface:
 		return useMethodSet
+	case *ssa.MakeClosure:
+		// A bound method value captures the receiver, so it needs the same
+		// method set as a call of the method. A generic method cannot live
+		// in the emulated interface either.
+		if fn, ok := ref.Fn.(*ssa.Function); ok {
+			if method, ok := fn.Object().(*types.Func); ok && isGenericMethod(method) {
+				return useGenericMethod
+			}
+		}
+		return useMethodSet
+	case *ssa.BinOp:
+		// Equality an interface value supports compares the dynamic type and
+		// value, which an emulated interface holding the original value does
+		// too, so equality with another value of the same type stays concrete.
+		// Comparing a nil-able non-interface value with nil needs the value's
+		// exact type: an interface holding a typed nil is not nil, so the
+		// emulated interface would silently change the result. A constant
+		// operand other than nil is converted to the operand's named type,
+		// which the emulated interface cannot convert to.
+		if ref.Op == token.EQL || ref.Op == token.NEQ {
+			other := ref.X
+			if other == val {
+				other = ref.Y
+			}
+			c, isConst := other.(*ssa.Const)
+			if !isConst {
+				return useConcrete
+			}
+			if c.IsNil() {
+				if _, isIface := val.Type().Underlying().(*types.Interface); isIface {
+					return useConcrete
+				}
+				return useExact
+			}
+		}
+		return useExact
 	case *ssa.Index, *ssa.IndexAddr, *ssa.Slice, *ssa.Range, *ssa.Lookup,
 		*ssa.Field, *ssa.FieldAddr:
 		// Reading an element, a field or a sub-slice, or ranging over the
 		// value, needs its structure; an interface value has none.
-		return useStructural
+		return useExact
 	}
-	return useConcrete
+	// Typed arguments, assignments, conversions, arithmetic, conditions,
+	// sends and returns all need the value's exact type, which the emulated
+	// interface replaces.
+	return useExact
 }
 
 // classifyCallUse reports whether a call, defer or go instruction uses val as
@@ -1012,31 +1531,22 @@ func classifyVarUse(ref ssa.Instruction, val ssa.Value) varUseKind {
 // CallCommon.Method; a call of a concrete method is a call of the method's
 // *ssa.Function, which is recognisable by its receiver.
 func classifyCallUse(call *ssa.CallCommon, val ssa.Value) varUseKind {
-	if builtin, ok := call.Value.(*ssa.Builtin); ok {
-		// These builtins read the value's structure in any argument position,
-		// and the emulated interface has none of it.
-		switch builtin.Name() {
-		case "len", "cap", "append", "copy", "delete", "clear":
-			for _, arg := range call.Args {
-				if arg == val {
-					return useStructural
-				}
+	if len(call.Args) > 0 && call.Args[0] == val {
+		if call.Method != nil {
+			return useMethodSet
+		}
+		if fn, ok := call.Value.(*ssa.Function); ok && fn.Signature.Recv() != nil {
+			if method, ok := fn.Object().(*types.Func); ok && isGenericMethod(method) {
+				return useGenericMethod
 			}
+			return useMethodSet
 		}
 	}
-	if len(call.Args) == 0 || call.Args[0] != val {
-		return useConcrete
-	}
-	if call.Method != nil {
-		return useMethodSet
-	}
-	if fn, ok := call.Value.(*ssa.Function); ok && fn.Signature.Recv() != nil {
-		if method, ok := fn.Object().(*types.Func); ok && isGenericMethod(method) {
-			return useGenericMethod
-		}
-		return useMethodSet
-	}
-	return useConcrete
+	// Passing the value as an argument, or to any builtin, needs its exact
+	// type. The builtins that read the value's structure, like len and clear,
+	// need it too, and the others do not accept the emulated interface or
+	// print it differently from the original concrete value.
+	return useExact
 }
 
 func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock, astBlock *AstBlock) error {
@@ -1074,7 +1584,7 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			return ah.AssignStmt(ast.NewIdent("_"), expr)
 		}
 
-		localVar := true
+		localVar := !fc.promotedAcrossBlocks[r]
 		for _, refInstr := range *refs {
 			if _, ok := refInstr.(*ssa.Phi); ok || refInstr.Block() != ssaBlock {
 				localVar = false
@@ -1103,10 +1613,17 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			continue
 		}
 
+		if v, ok := instr.(ssa.Value); ok && fc.hiddenFields[v] != nil {
+			continue
+		}
 		var stmt ast.Stmt
 		switch instr := instr.(type) {
 		case *ssa.Alloc:
 			varType := instr.Type().Underlying().(*types.Pointer).Elem()
+			_, structParam := fc.structParamAllocs[instr]
+			if structParam {
+				varType = fc.structParamAllocs[instr]
+			}
 			// The allocation's element type is the type of the variable that
 			// stands for it, so it has to be written as itself. Convert would
 			// otherwise substitute the emulated interface of an unexported
@@ -1123,6 +1640,8 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			if resultName, ok := fc.namedResultAllocs[instr]; ok {
 				// Deferred calls must update the named result before it reaches the caller.
 				stmt = defineVar(instr, &ast.UnaryExpr{Op: token.AND, X: ast.NewIdent(resultName)})
+			} else if structParam {
+				stmt = defineTypedVar(instr, types.NewPointer(varType), ah.CallExprByName("new", varExpr))
 			} else {
 				stmt = defineVar(instr, ah.CallExprByName("new", varExpr))
 			}
@@ -1166,28 +1685,28 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			name := fc.tupleVarName(instr.Tuple, instr.Index)
 			stmt = defineVar(instr, ast.NewIdent(name))
 		case *ssa.Field:
-			xExpr, err := fc.convertSsaValue(instr.X)
+			if param, ok := structParamPointer(instr.X.Type()); ok && fc.structParamAlloc(instr.X) == nil {
+				return fmt.Errorf("field %d not found in %v", instr.Field, param)
+			}
+			field, err := getField(instr.X.Type(), instr.Field)
 			if err != nil {
 				return err
 			}
-
-			fieldName, err := getFieldName(instr.X.Type(), instr.Field)
+			xExpr, err := fc.fieldBase(instr.X)
 			if err != nil {
 				return err
 			}
-			stmt = defineVar(instr, ah.SelectExpr(xExpr, ast.NewIdent(fieldName)))
+			stmt = defineVar(instr, ah.SelectExpr(xExpr, ast.NewIdent(field.Name())))
 		case *ssa.FieldAddr:
-			xExpr, err := fc.convertSsaValue(instr.X)
+			if param, ok := structParamPointer(instr.X.Type()); ok && fc.structParamAlloc(instr.X) == nil {
+				return fmt.Errorf("field %d not found in %v", instr.Field, param)
+			}
+			field, err := getField(instr.X.Type(), instr.Field)
 			if err != nil {
 				return err
 			}
 
-			fieldName, err := getFieldName(instr.X.Type(), instr.Field)
-			if err != nil {
-				return err
-			}
-
-			if fieldName == "_" {
+			if field.Name() == "_" {
 				// Blank fields cannot be referenced; the store to them is a
 				// no-op, but its value expression may still have side effects.
 				fieldType := instr.Type().Underlying().(*types.Pointer).Elem()
@@ -1199,9 +1718,13 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 				break
 			}
 
+			xExpr, err := fc.fieldBase(instr.X)
+			if err != nil {
+				return err
+			}
 			stmt = defineVar(instr, &ast.UnaryExpr{
 				Op: token.AND,
-				X:  ah.SelectExpr(xExpr, ast.NewIdent(fieldName)),
+				X:  ah.SelectExpr(xExpr, ast.NewIdent(field.Name())),
 			})
 		case *ssa.Go:
 			callExpr, err := fc.convertCall(instr.Call)
@@ -1215,6 +1738,7 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			if err != nil {
 				return err
 			}
+			xExpr = derefTypeParamPointer(xExpr, (*args[0]).Type())
 			indexExpr, err := fc.indexOperand(*args[0], *args[1])
 			if err != nil {
 				return err
@@ -1315,7 +1839,8 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			if err != nil {
 				return err
 			}
-			if isStringType(instr.X.Type()) {
+			typ := RangeType(instr.X.Type())
+			if typ != nil && isStringType(typ) {
 				runeIdxName := fc.tupleVarName(instr, 0)
 				iterValName := fc.tupleVarName(instr, 1)
 				offsetsName := fc.tupleVarName(instr, 2)
@@ -1340,13 +1865,15 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 					},
 					ah.AssignStmt(ast.NewIdent(runeIdxName), ah.IntLit(0)),
 				)
-			} else {
-				makeIterExpr, nextType, err := makeMapIteratorPolyfill(fc.tc, instr.X.Type().Underlying().(*types.Map))
+			} else if m, ok := typ.(*types.Map); ok {
+				makeIterExpr, nextType, err := makeMapIteratorPolyfill(fc.tc, m)
 				if err != nil {
 					return err
 				}
 
 				stmt = defineTypedVar(instr, nextType, ah.CallExpr(makeIterExpr, xExpr))
+			} else {
+				return fmt.Errorf("range over %v: no map or string type", instr.X.Type())
 			}
 		case *ssa.Select:
 			const reservedTupleIdx = 2
@@ -1366,7 +1893,7 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 				var commStmt ast.Stmt
 				switch state.Dir {
 				case types.SendOnly:
-					valueExpr, err := fc.convertSsaValue(state.Send)
+					valueExpr, err := fc.convertAssignable(state.Send)
 					if err != nil {
 						return err
 					}
@@ -1419,6 +1946,7 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			if err != nil {
 				return err
 			}
+			valExpr = derefTypeParamPointer(valExpr, instr.X.Type())
 			sliceExpr := &ast.SliceExpr{X: valExpr}
 			if instr.Low != nil {
 				sliceExpr.Low, err = fc.sliceOperand(instr, instr.Low)
@@ -1462,6 +1990,13 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 			if err != nil {
 				return err
 			}
+			if core := fc.structParamAlloc(instr.Addr); core != nil {
+				castExpr, err := fc.castCallExpr(core, valExpr)
+				if err != nil {
+					return err
+				}
+				valExpr = castExpr
+			}
 			stmt = ah.AssignStmt(&ast.StarExpr{X: addrExpr}, valExpr)
 		case *ssa.TypeAssert:
 			valExpr, err := fc.convertSsaValue(instr.X)
@@ -1495,20 +2030,32 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 					X:  valExpr,
 				})
 			} else if instr.Op == token.MUL {
-				stmt = defineVar(instr, &ast.StarExpr{X: valExpr})
+				var expr ast.Expr = &ast.StarExpr{X: valExpr}
+				if fc.isStructParamAlloc(instr.X) {
+					castExpr, err := fc.castCallExpr(instr.Type(), expr)
+					if err != nil {
+						return err
+					}
+					expr = castExpr
+				}
+				stmt = defineVar(instr, expr)
 			} else {
 				stmt = defineVar(instr, &ast.UnaryExpr{Op: instr.Op, X: valExpr})
 			}
 		case *ssa.MakeClosure:
 			anonFunc := instr.Fn.(*ssa.Function)
 			if strings.HasSuffix(anonFunc.Name(), "$bound") {
-				recvExpr, err := fc.convertSsaValue(instr.Bindings[0])
+				recvExpr, err := fc.fieldBase(instr.Bindings[0])
 				if err != nil {
 					return err
 				}
 				methodName := strings.TrimSuffix(anonFunc.Name(), "$bound")
 				methodName, _, _ = strings.Cut(methodName, "[")
-				stmt = defineVar(instr, ah.SelectExpr(recvExpr, ast.NewIdent(methodName)))
+				methodExpr, err := fc.indexWithTypeArgs(ah.SelectExpr(recvExpr, ast.NewIdent(methodName)), methodTypeArgs(anonFunc))
+				if err != nil {
+					return err
+				}
+				stmt = defineVar(instr, methodExpr)
 				break
 			}
 
@@ -1573,7 +2120,21 @@ func (fc *funcConverter) convertBlock(astFunc *AstFunc, ssaBlock *ssa.BasicBlock
 		}
 	case *ssa.Return:
 		exitStmt := &ast.ReturnStmt{Return: exit.Pos()}
-		for _, result := range exit.Results {
+		for i, result := range exit.Results {
+			if fc.structParamAlloc(result) != nil {
+				// Return the same pointer for repeated uses of one allocation.
+				if prev := slices.Index(exit.Results[:i], result); prev >= 0 {
+					exitStmt.Results = append(exitStmt.Results, exitStmt.Results[prev])
+					continue
+				}
+				resultExpr, stmts, err := fc.materializeStructParamPtr(result.(*ssa.Alloc))
+				if err != nil {
+					return err
+				}
+				astBlock.Body = append(astBlock.Body, stmts...)
+				exitStmt.Results = append(exitStmt.Results, resultExpr)
+				continue
+			}
 			resultExpr, err := fc.convertSsaValue(result)
 			if err != nil {
 				return err
@@ -1611,8 +2172,14 @@ func (fc *funcConverter) convertAnonFuncs(anonFuncs []*ssa.Function) ([]ast.Stmt
 		for j, param := range anonFunc.Params {
 			field := anonLit.Type.Params.List[j]
 			if len(field.Names) == 0 {
-				field.Names = []*ast.Ident{ast.NewIdent(param.Name())}
+				field.Names = []*ast.Ident{ast.NewIdent(fc.bindingName(param.Name()))}
 			}
+		}
+		// Assign the names before converting the body so that its references
+		// to the same free variables use the same spelling.
+		freeVarNames := make([]string, len(anonFunc.FreeVars))
+		for j, freeVar := range anonFunc.FreeVars {
+			freeVarNames[j] = fc.freeVarName(freeVar)
 		}
 		anonStmts, err := fc.convertToStmts(anonFunc)
 		if err != nil {
@@ -1622,8 +2189,8 @@ func (fc *funcConverter) convertAnonFuncs(anonFuncs []*ssa.Function) ([]ast.Stmt
 
 		if len(anonFunc.FreeVars) > 0 {
 			var closureVars []*types.Var
-			for _, freeVar := range anonFunc.FreeVars {
-				closureVars = append(closureVars, types.NewVar(token.NoPos, nil, freeVar.Name(), freeVar.Type()))
+			for j, freeVar := range anonFunc.FreeVars {
+				closureVars = append(closureVars, types.NewVar(token.NoPos, nil, freeVarNames[j], freeVar.Type()))
 			}
 
 			makeClosureType := types.NewSignatureType(nil, nil, nil, types.NewTuple(closureVars...), types.NewTuple(
@@ -1658,7 +2225,7 @@ func (fc *funcConverter) convertToStmts(ssaFunc *ssa.Function) ([]ast.Stmt, erro
 		}
 	}
 	for i := 0; hasDefer && i < results.Len(); i++ {
-		name := results.At(i).Name()
+		name := fc.bindingName(results.At(i).Name())
 		if name == "" || name == "_" {
 			continue
 		}
@@ -1689,6 +2256,8 @@ func (fc *funcConverter) convertToStmts(ssaFunc *ssa.Function) ([]ast.Stmt, erro
 			fc.namedResultAllocs[resultAlloc] = name
 		}
 	}
+	fc.indexStructParamAllocs(ssaFunc)
+	fc.indexPromotedFields(ssaFunc)
 	stmts, err := fc.convertAnonFuncs(ssaFunc.AnonFuncs)
 	if err != nil {
 		return nil, err
@@ -1738,7 +2307,7 @@ func (fc *funcConverter) convertToStmts(ssaFunc *ssa.Function) ([]ast.Stmt, erro
 			anyKnown = true
 			uses.MethodSet = uses.MethodSet || groupUses.MethodSet
 			uses.Concrete = uses.Concrete || groupUses.Concrete
-			uses.Structural = uses.Structural || groupUses.Structural
+			uses.Exact = uses.Exact || groupUses.Exact
 			uses.GenericMethod = uses.GenericMethod || groupUses.GenericMethod
 		}
 		if !anyKnown {

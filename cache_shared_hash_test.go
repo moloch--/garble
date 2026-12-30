@@ -126,15 +126,18 @@ func TestMainLinknameTargetNaming(t *testing.T) {
 		{"block comment", "package p\n/*\n//go:linkname counter main.counter\n*/\n", ""},
 	} {
 		targets := make(map[string]bool)
-		collectMainLinknameTargets([]byte(test.src), targets)
+		for _, target := range linknameTargets([]byte(test.src)) {
+			if name, ok := strings.CutPrefix(target, "main."); ok {
+				collectMainLinknameTarget(name, targets)
+			}
+		}
 		got := strings.Join(slices.Sorted(maps.Keys(targets)), ",")
 		if got != test.want {
 			t.Errorf("%s: got %q, want %q", test.name, got, test.want)
 		}
 	}
 
-	old := sharedCache
-	t.Cleanup(func() { sharedCache = old })
+	restoreOnCleanup(t, &sharedCache)
 	sharedCache = &sharedCacheType{
 		ListedPackages:      newListedPackages(),
 		MainLinknameTargets: []string{"counter"},
@@ -169,8 +172,7 @@ func TestMainLinknameTargetNaming(t *testing.T) {
 }
 
 func TestLinknameActionID(t *testing.T) {
-	old := sharedCache
-	t.Cleanup(func() { sharedCache = old })
+	restoreOnCleanup(t, &sharedCache)
 	pkg := func(path, action string) *listedPackage {
 		return &listedPackage{ImportPath: path, BuildID: strings.Repeat(action, 20) + "/content"}
 	}

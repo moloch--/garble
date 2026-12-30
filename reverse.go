@@ -22,7 +22,7 @@ import (
 
 // commandReverse implements "garble reverse".
 func commandReverse(args []string) error {
-	flags, args := splitFlagsFromArgs(args)
+	flags, args := splitFlagsFromArgs(args, booleanFlags)
 	if hasHelpFlag(flags) || len(args) == 0 {
 		fmt.Fprint(os.Stderr, `
 usage: garble [garble flags] reverse [build flags] [-test] package [files]
@@ -217,6 +217,13 @@ func newReverser() (*strings.Replacer, map[string]string, error) {
 				}
 			}
 			for node := range ast.Preorder(file) {
+				if sel, ok := node.(*ast.SelectorExpr); ok {
+					// A selector dot is marked with the receiver's last
+					// token, split selectors included.
+					if pos := selectorDotOrigin(sel); pos.IsValid() {
+						addPosition(pos)
+					}
+				}
 				if converted {
 					switch node := node.(type) {
 					case *ast.BinaryExpr:
@@ -247,10 +254,19 @@ func newReverser() (*strings.Replacer, map[string]string, error) {
 						addPosition(node.Sel.Pos())
 					}
 				}
+				// A runtime-raised panic can sit at an expression start,
+				// at its operator or delimiter token, or at a send's arrow.
+				// Literal decoding compresses a multi-line string to a
+				// shorter call, so a later expression in the same statement
+				// needs its own marker.
+				for _, pos := range appendExprPositions(nil, node) {
+					if pos.IsValid() {
+						addPosition(pos)
+					}
+				}
 				switch node := node.(type) {
 
 				// Replace names.
-				// TODO: do var names ever show up in output?
 				case *ast.FuncDecl:
 					if node.Recv != nil {
 						replaces = append(replaces, methodName(lpkg, node.Name.Name), node.Name.Name)
@@ -259,6 +275,14 @@ func newReverser() (*strings.Replacer, map[string]string, error) {
 					}
 				case *ast.TypeSpec:
 					addHashedWithPackage(node.Name.Name)
+				case *ast.ValueSpec:
+					// Package-level variables and constants are named by
+					// linker diagnostics, such as a failed -X assignment.
+					for _, name := range node.Names {
+						if name.Name != "_" {
+							addHashedWithPackage(name.Name)
+						}
+					}
 				case *ast.Field:
 					for _, name := range node.Names {
 						obj, _ := tf.info.ObjectOf(name).(*types.Var)
@@ -270,7 +294,7 @@ func newReverser() (*strings.Replacer, map[string]string, error) {
 						if strct == nil {
 							panic("could not find struct for field " + name.Name)
 						}
-						replaces = append(replaces, hashWithStruct(strct, originObj), name.Name)
+						replaces = append(replaces, obfuscatedFieldName(tf.curPkg, strct, originObj), name.Name)
 					}
 
 				case *ast.CallExpr:

@@ -219,9 +219,10 @@ func effect(text string) record { calls++; return record{text} }
 var side = effect(%q)
 func main() { println(live, liveRecord.Text, side.Text, calls) }
 `, value, value, value, value, value), 0, info)
-			file, inits := ObfuscateWithGlobalInitsAndOptions(rand.New(rand.NewSource(1)), file, info, nil, nil, nil, func(r *rand.Rand, base string) string {
+			file, roots, inits := ObfuscateWithGlobalInitsAndOptions(rand.New(rand.NewSource(1)), file, info, nil, nil, nil, func(r *rand.Rand, base string) string {
 				return fmt.Sprintf("hidden_%s_%x", base, r.Uint64())
 			}, Options{SharedStrings: true, SharedShortStrings: short})
+			InsertRoots(file, roots)
 			want := []string{"live", "dead", "liveRecord", "deadRecord"}
 			if len(inits) != len(want) {
 				t.Fatalf("got certificates %v, want %v", inits, want)

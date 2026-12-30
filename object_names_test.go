@@ -6,7 +6,6 @@ package main
 import (
 	"encoding/json"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
@@ -19,22 +18,86 @@ import (
 
 func objectNamesTransformer(t *testing.T, path, source string) *transformer {
 	t.Helper()
+	tf, _ := objectNamesFile(t, path, source)
+	return tf
+}
+
+func objectNamesFile(t *testing.T, path, source string) (*transformer, *ast.File) {
+	t.Helper()
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "names.go", source, 0)
-	if err != nil {
-		t.Fatal(err)
+	file := parseTestFile(t, fset, "names.go", source, 0)
+	info := &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Defs:  make(map[*ast.Ident]types.Object),
+		Uses:  make(map[*ast.Ident]types.Object),
 	}
-	pkg, err := new(types.Config).Check(path, fset, []*ast.File{file}, nil)
+	pkg, err := new(types.Config).Check(path, fset, []*ast.File{file}, info)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lpkg := &listedPackage{ImportPath: path, Name: pkg.Name(), CompiledGoFiles: []string{"names.go"}, GarbleActionID: [32]byte{1}}
 	pkgs := newListedPackages()
 	pkgs.set(path, lpkg)
-	old := sharedCache
+	restoreOnCleanup(t, &sharedCache)
 	sharedCache = &sharedCacheType{ListedPackages: pkgs}
-	t.Cleanup(func() { sharedCache = old })
-	return &transformer{curPkg: lpkg, pkg: pkg}
+	return &transformer{curPkg: lpkg, pkg: pkg, info: info, fieldToStruct: computeFieldToStruct(info)}, file
+}
+
+func TestCPUFeatureFieldNames(t *testing.T) {
+	tf := objectNamesTransformer(t, "internal/cpu", `package cpu
+type CacheLinePad struct{ _ [64]byte }
+var X86 struct {
+	_ CacheLinePad
+	HasAVX bool
+	HasAES bool
+	HasVAES bool
+}
+var Plain struct{ HasAVX bool }
+var OtherPad struct {
+	_ CacheLinePad
+	HasAES bool
+}
+`)
+	sharedCache.BinaryContentID = []byte("test")
+	fieldsOf := func(name string) *types.Struct {
+		obj := tf.pkg.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("missing %s", name)
+		}
+		strct, ok := obj.Type().Underlying().(*types.Struct)
+		if !ok {
+			t.Fatalf("%s is not a struct", name)
+		}
+		return strct
+	}
+	x86 := fieldsOf("X86")
+	for field := range x86.Fields() {
+		got := hashWithStruct(x86, field)
+		switch field.Name() {
+		case "HasAVX", "HasAES":
+			if got != field.Name() {
+				t.Errorf("X86.%s was hashed to %q", field.Name(), got)
+			}
+		case "HasVAES":
+			if got == field.Name() {
+				t.Error("X86.HasVAES unexpectedly kept its name")
+			}
+		}
+	}
+	for _, tc := range []struct{ strct, field string }{
+		{"Plain", "HasAVX"},
+		{"OtherPad", "HasAES"},
+	} {
+		strct := fieldsOf(tc.strct)
+		for field := range strct.Fields() {
+			if field.Name() != tc.field {
+				continue
+			}
+			if got := hashWithStruct(strct, field); got == field.Name() {
+				t.Errorf("%s.%s unexpectedly kept its name", tc.strct, field.Name())
+			}
+		}
+	}
 }
 
 func TestObfuscatedCoverageNames(t *testing.T) {
@@ -61,9 +124,7 @@ var goCover_1 [4]uint32
 			t.Cleanup(func() { sharedTempDir = oldTemp })
 			original := `{"MetaVar":"goCover_M","PkgIdVar":"goCover_P","CounterPrefix":"goCover_","CounterMode":"atomic","MetaLen":1,"UnknownSetting":[1,2]}`
 			path := filepath.Join(dir, "original.json")
-			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
-				t.Fatal(err)
-			}
+			writeTestFile(t, path, []byte(original), 0600)
 			flags, err := tf.transformCoverageConfig([]string{"-coveragecfg", path})
 			if err != nil {
 				t.Fatal(err)
@@ -141,9 +202,7 @@ const private = Exported + 1
 	asmPath := filepath.Join(dir, hashWithPackage(tf.curPkg, "asm.s")+".s")
 	headerPath := filepath.Join(dir, "garbled_constants.h")
 	for path, data := range map[string]string{asmPath: "#include \"garbled_constants.h\"\nMOVQ $const_Exported, AX\n", headerPath: "#define HEADER_CONST const_Exported\n"} {
-		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
+		writeTestFile(t, path, []byte(data), 0600)
 	}
 	if _, err := tf.transformAsm([]string{"asm.s"}); err != nil {
 		t.Fatal(err)
@@ -158,4 +217,34 @@ const private = Exported + 1
 			t.Errorf("assembly/header constant not mapped in %s: %s", filepath.Base(path), data)
 		}
 	}
+}
+
+func TestHiddenEmbeddedScope(t *testing.T) {
+	const source = `package fields
+type Item[T any] struct{ Value T }
+func (Item[T]) Item() {}
+type Box[T any] struct{ *Item[T] }
+func read(b Box[int]) int { return b.Item.Value }
+`
+	tf, file := objectNamesFile(t, "example/fields", source)
+	sharedCache.BinaryContentID = []byte("fields")
+	before := len(file.Decls)
+	tf.transformGoFile(file)
+	if got := len(file.Decls) - before; got != 0 {
+		t.Fatalf("generated %d package declarations, want 0", got)
+	}
+	want := obfuscatedMethodName("Item")
+	if !tf.hasEmbeddedNames {
+		t.Fatal("embedded field name was not passed to the compiler")
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		id, ok := node.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if v, ok := tf.info.Uses[id].(*types.Var); ok && v.Embedded() && id.Name != want {
+			t.Errorf("selector = %q, want %q", id.Name, want)
+		}
+		return true
+	})
 }

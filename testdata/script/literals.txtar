@@ -7,17 +7,19 @@ exec ./main$exe
 cmp stderr main.stderr
 
 binsubstr main$exe 'skip typed const' 'skip untyped const' 'sz<min'
-! binsubstr main$exe 'garbleDecrypt' 'Lorem Ipsum' 'dolor sit amet' 'first assign' 'second assign' 'First Line' 'Second Line' 'secret map value' 'obfuscated with shadowed builtins' '1: literal in' 'an secret array' '2: literal in' 'a secret slice' 'to obfuscate' 'also obfuscate' 'stringTypeField String' 'testMap1 key' 'Obfuscate this block' 'also obfuscate this' 'oversize concat secret' 'parens!!' 'skip typed var' 'skip typed var assign' 'stringTypeField strType' 'stringType lambda func return' 'testMap2 key' 'testMap3 key' 'testMap1 value' 'testMap3 value' 'testMap1 new value' 'testMap3 new value' 'stringType func param' 'stringType return' 'named case label secret'
+! binsubstr main$exe 'garbleDecrypt' 'Lorem Ipsum' 'dolor sit amet' 'first assign' 'second assign' 'First Line' 'Second Line' 'secret map value' 'obfuscated with shadowed builtins' '1: literal in' 'an secret array' '2: literal in' 'a secret slice' 'to obfuscate' 'also obfuscate' 'stringTypeField String' 'testMap1 key' 'Obfuscate this block' 'also obfuscate this' 'oversize concat secret' 'parens!!' 'skip typed var' 'skip typed var assign' 'import alias shadow literal marker' 'stringTypeField strType' 'stringType lambda func return' 'testMap2 key' 'testMap3 key' 'testMap1 value' 'testMap3 value' 'testMap1 new value' 'testMap3 new value' 'stringType func param' 'stringType return' 'named case label secret'
 # A named string type with type arguments has to be decoded in every position,
 # like its non-generic sibling above.
 ! binsubstr main$exe 'generic global secret' 'generic nested secret' 'generic return secret' 'generic param secret' 'generic field secret' 'generic map key secret' 'generic map value secret'
 ! binsubstr main$exe 'initialized owner of linked string'
 ! binsubstr main$exe 'append variadic secret payload abcdefghijklmnopqrstuvwxyz' 'copy untyped secret abcdefghijklmnopqrstuvwxyz' 'local option key' 'local option value'
+! binsubstr main$exe 'alias append builtin secret marker' 'alias copy builtin secret marker' 'typeparam append byte builtin secret marker' 'typeparam copy byte builtin secret marker' 'typeparam append alias builtin secret marker' 'typeparam copy alias builtin secret marker' 'named append builtin secret marker' 'named copy builtin secret marker'
 ! binsubstr main$exe 'alias of string var secret' 'alias of string slice secret' 'alias of string map key secret' 'alias of string field secret' 'alias of string return secret' 'alias of string arg secret' 'alias of string conversion secret'
 ! binsubstr main$exe 'elemuint8slice' 'elemaliasslice' 'elemuint8array' 'elemaliasarray'
 ! binsubstr main$exe 'namedcomposite' 'aliascomposite' 'namedarrayse' 'pointercompo' 'fieldcomposit' 'fieldarrayse'
 ! binsubstr main$exe 'typeparam local secret' 'typeparam return secret' 'typeparam concat secret' 'typeparam arg secret' 'typeparam field secret' 'typeparam slice secret' 'typeparam map key secret' 'typeparam map value secret' 'typeparam append secret' 'typeparam array secret' 'typeparam closure secret' 'typeparam method local secret' 'typeparam case secret'
 ! binsubstr main$exe 'TPARRAYBYTEMARKER0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012'
+! binsubstr main$exe 'untyped range operand literal 0123456789' 'untyped slice operand literal 0123456789' 'untyped index operand literal 9876543210' 'untyped rangeslice operand 0123456789'
 
 [short] stop # checking that the build is reproducible is slow
 
@@ -31,15 +33,17 @@ bincmp main$exe main_old$exe
 go build
 exec ./main$exe
 cmp stderr main.stderr
-binsubstr main$exe 'Lorem Ipsum' 'dolor sit amet' 'second assign' 'First Line' 'Second Line' 'secret map value' 'obfuscated with shadowed builtins' '1: literal in' 'an secret array' '2: literal in' 'a secret slice' 'to obfuscate' 'also obfuscate' 'stringTypeField String' 'testMap1 key' 'Obfuscate this block' 'also obfuscate this' 'oversize concat secret'
+binsubstr main$exe 'Lorem Ipsum' 'dolor sit amet' 'second assign' 'import alias shadow literal marker' 'First Line' 'Second Line' 'secret map value' 'obfuscated with shadowed builtins' '1: literal in' 'an secret array' '2: literal in' 'a secret slice' 'to obfuscate' 'also obfuscate' 'stringTypeField String' 'testMap1 key' 'Obfuscate this block' 'also obfuscate this' 'oversize concat secret'
 # The plain build proves these markers are materialized at all, so the negative
 # assertions above cannot pass for a literal the compiler never emits.
 binsubstr main$exe 'named case label secret' 'generic global secret' 'generic nested secret' 'generic return secret' 'generic param secret' 'generic field secret' 'generic map key secret' 'generic map value secret'
 binsubstr main$exe 'alias of string var secret' 'alias of string slice secret' 'alias of string map key secret' 'alias of string field secret' 'alias of string return secret' 'alias of string arg secret' 'alias of string conversion secret'
 binsubstr main$exe 'elemuint8slice' 'elemaliasslice' 'elemuint8array' 'elemaliasarray' 'elemconvuint8' 'elemconvalias' 'elemconvdefined'
 binsubstr main$exe 'namedcomposite' 'aliascomposite' 'namedarrayse' 'pointercompo' 'fieldcomposit' 'fieldarrayse'
+binsubstr main$exe 'alias append builtin secret marker' 'alias copy builtin secret marker' 'typeparam append byte builtin secret marker' 'typeparam copy byte builtin secret marker' 'typeparam append alias builtin secret marker' 'typeparam copy alias builtin secret marker' 'named append builtin secret marker' 'named copy builtin secret marker'
 binsubstr main$exe 'typeparam local secret' 'typeparam return secret' 'typeparam concat secret' 'typeparam arg secret' 'typeparam field secret' 'typeparam slice secret' 'typeparam map key secret' 'typeparam map value secret' 'typeparam append secret' 'typeparam array secret' 'typeparam closure secret' 'typeparam method local secret' 'typeparam case secret'
 binsubstr main$exe 'TPARRAYBYTEMARKER0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012'
+binsubstr main$exe 'untyped range operand literal 0123456789' 'untyped slice operand literal 0123456789' 'untyped index operand literal 9876543210' 'untyped rangeslice operand 0123456789'
 
 # Generate and write random literals into a separate file.
 # Huge literals must use the bounded-AST decoder instead of per-byte expressions.
@@ -190,6 +194,13 @@ func recordOrder(v string) string {
 	return v
 }
 
+// A decoder root created in another file must precede this file's variables
+// too: crossFirst calls crossFileValue in order_later.go, whose body decodes a
+// literal, and Go's initialization dependencies follow function bodies.
+var crossFileLog []string
+var crossFirst = crossFileValue()
+var crossSecond = len(crossFileLog) == 1
+
 func observeScheduled() string {
 	if dependency != "initialized before its dependent" {
 		panic("literal dependency scheduling changed")
@@ -231,6 +242,9 @@ func init() {
 	if !orderSecond || orderFirst != "first initializer literal payload" || len(orderLog) != 1 {
 		panic("literal initializer order changed")
 	}
+	if !crossSecond || crossFirst != "cross-file decoder literal payload abcdefghijklmnopqrstuvwxyz" || len(crossFileLog) != 1 || crossFileLog[0] != "cross" {
+		panic("cross-file literal initializer order changed")
+	}
 	if !mapScheduled || literalMapAddress != &literalMap || (*literalMapAddress)["an eagerly initialized map key"] != 'x' {
 		panic("map address or eager initialization changed")
 	}
@@ -246,6 +260,14 @@ func init() {
 		panic("literal global mutation changed")
 	}
 	global_ref.Check()
+}
+
+-- order_later.go --
+package main
+
+func crossFileValue() string {
+	crossFileLog = append(crossFileLog, "cross")
+	return "cross-file decoder literal payload abcdefghijklmnopqrstuvwxyz"
 }
 
 -- opt/opt.go --
@@ -300,6 +322,7 @@ go 1.23
 package main
 
 import (
+	"os"
 	_ "runtime/debug"
 	_ "unsafe"
 
@@ -539,6 +562,7 @@ var (
 	aliasElemConv   = []byteAliasElem("elemconvalias")
 	definedElemConv = []byteDefinedElem("elemconvdefined")
 )
+
 // A composite literal of a defined type or of an alias of []byte holds the same
 // bytes as the unnamed spelling, so both spellings have to be decoded.
 var namedByteComposite = namedByteSlice{'n', 'a', 'm', 'e', 'd', 'c', 'o', 'm', 'p', 'o', 's', 'i', 't', 'e'}
@@ -633,6 +657,50 @@ func typeParamRuneConv[S ~[]rune]() S {
 	return S("héllo wörld ünïcode")
 }
 
+// A constraint can reach its rune-slice core through an embedded named
+// interface, including an interface that also carries methods. The conversion
+// still has plain Go's exact capacity.
+type nestedRuneBase interface{ ~[]rune }
+
+type nestedRuneConstraint interface{ nestedRuneBase }
+
+type doubleNestedRune interface{ nestedRuneConstraint }
+
+type nestedRuneMethodBase interface {
+	~[]rune
+	Marker()
+}
+
+type nestedRuneMethod interface{ nestedRuneMethodBase }
+
+type nestedRuneElemBase interface{ ~[]definedRuneElem }
+
+type nestedRuneElemConstraint interface{ nestedRuneElemBase }
+
+type markedRunes []rune
+
+func (markedRunes) Marker() {}
+
+func nestedRuneConv[S nestedRuneConstraint]() S {
+	return S("héllo wörld ünïcode")
+}
+
+func inlineNestedRuneConv[S interface{ nestedRuneBase }]() S {
+	return S("héllo wörld ünïcode")
+}
+
+func doubleNestedRuneConv[S doubleNestedRune]() S {
+	return S("héllo wörld ünïcode")
+}
+
+func nestedRuneMethodConv[S nestedRuneMethod]() S {
+	return S("héllo wörld ünïcode")
+}
+
+func nestedRuneElemConv[S nestedRuneElemConstraint]() S {
+	return S("é界Ωruneelemconv")
+}
+
 func typeParamDefinedByteLiteral[S ~[]typeParamByte]() S {
 	return S{1, 2, 3, 4, 5, 6, 7, 8}
 }
@@ -656,12 +724,29 @@ func main() {
 	if got := typeParamRuneConv[[]rune](); len(got) != cap(got) || got[0] != 'h' || got[len(got)-1] != 'e' {
 		panic("type parameter rune slice conversion changed")
 	}
+	if got := nestedRuneConv[[]rune](); len(got) != cap(got) || len(got) != 19 || got[0] != 'h' || got[len(got)-1] != 'e' {
+		panic("nested rune constraint conversion changed")
+	}
+	if got := inlineNestedRuneConv[[]rune](); len(got) != cap(got) || len(got) != 19 {
+		panic("inline nested rune constraint conversion changed")
+	}
+	if got := doubleNestedRuneConv[[]rune](); len(got) != cap(got) || len(got) != 19 {
+		panic("double nested rune constraint conversion changed")
+	}
+	if got := nestedRuneMethodConv[markedRunes](); len(got) != cap(got) || len(got) != 19 || got[0] != 'h' {
+		panic("nested rune method constraint conversion changed")
+	}
+	if got := nestedRuneElemConv[definedRuneElemSlice](); len(got) != cap(got) || len(got) != 15 || got[0] != 'é' || got[len(got)-1] != 'v' {
+		panic("nested rune element constraint conversion changed")
+	}
 	if got := typeParamDefinedByteLiteral[[]typeParamByte](); len(got) != 8 || byte(got[7]) != 8 {
 		panic("type parameter defined byte literal changed")
 	}
 	checkRepeatedLiterals()
 	checkAppendString()
 	checkCopyString()
+	checkByteSliceBuiltinStrings()
+	checkUntypedStringOperands()
 	checkLiteralOwners()
 	if len(namedPayload) != cap(namedPayload) || namedPayload[0] != 'a' || namedPayload[len(namedPayload)-1] != 0xff {
 		panic("named byte slice literal changed")
@@ -749,6 +834,7 @@ func main() {
 	constantTest()
 	byteTest()
 	shadowTest()
+	importShadowTest()
 	dotImportTest()
 	multipleTimeImportTest()
 	if !namedCaseLabel(0) {
@@ -768,6 +854,56 @@ func main() {
 
 type stringType string
 
+var (
+	untypedRefRange      = "untyped range operand literal 0123456789"
+	untypedRefSlice      = "untyped slice operand literal 0123456789"
+	untypedRefIndex      = "untyped index operand literal 9876543210"
+	untypedRefRangeSlice = "untyped rangeslice operand 0123456789"
+)
+
+// A string literal used directly as a range, slice or index operand keeps the
+// untyped string type in go/types, while assigning it to a global variable
+// converts it to the predeclared string type. Both forms must keep the same
+// values and be decoded under -literals.
+func checkUntypedStringOperands() {
+	idx := len(os.Args) - 1
+
+	literalSum, literalCount := 0, 0
+	for _, r := range "untyped range operand literal 0123456789" {
+		literalSum += int(r)
+		literalCount++
+	}
+	var refSum, refCount int
+	for _, r := range untypedRefRange {
+		refSum += int(r)
+		refCount++
+	}
+	if literalSum != refSum || literalCount != refCount {
+		panic("untyped range operand changed")
+	}
+
+	if "untyped slice operand literal 0123456789"[idx:] != untypedRefSlice[idx:] {
+		panic("untyped slice operand changed")
+	}
+	if "untyped index operand literal 9876543210"[idx] != untypedRefIndex[idx] {
+		panic("untyped index operand changed")
+	}
+
+	rangesliceSum, rangesliceCount := 0, 0
+	for _, r := range "untyped rangeslice operand 0123456789"[idx:] {
+		rangesliceSum += int(r)
+		rangesliceCount++
+	}
+	var refRangeSliceSum, refRangeSliceCount int
+	for _, r := range untypedRefRangeSlice[idx:] {
+		refRangeSliceSum += int(r)
+		refRangeSliceCount++
+	}
+	if rangesliceSum != refRangeSliceSum || rangesliceCount != refRangeSliceCount {
+		panic("untyped rangeslice operand changed")
+	}
+}
+
 func checkAppendString() {
 	first := append([]byte(nil), "append variadic secret payload abcdefghijklmnopqrstuvwxyz"...)
 	second := append([]byte(nil), "append variadic secret payload abcdefghijklmnopqrstuvwxyz"...)
@@ -784,6 +920,72 @@ func checkCopyString() {
 	n := copy(dst, "copy untyped secret abcdefghijklmnopqrstuvwxyz")
 	if string(dst[:n]) != "copy untyped secret abcdefghijklmnopqrstuvwxyz" {
 		panic("copy string literal changed")
+	}
+}
+
+// The string special cases of append and copy take any slice whose element
+// type is byte: []byte, a slice of a byte alias, a named byte slice, or a type
+// parameter constrained to one of those slice cores.
+func appendAliasBytes(dst []byteAliasElem) []byteAliasElem {
+	return append(dst, "alias append builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"...)
+}
+
+func copyAliasBytes(dst []byteAliasElem) int {
+	return copy(dst, "alias copy builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+}
+
+func appendTypeParamBytes[T ~[]byte](dst T) T {
+	return append(dst, "typeparam append byte builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"...)
+}
+
+func copyTypeParamBytes[T ~[]byte](dst T) int {
+	return copy(dst, "typeparam copy byte builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+}
+
+func appendTypeParamAlias[T ~[]byteAliasElem](dst T) T {
+	return append(dst, "typeparam append alias builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"...)
+}
+
+func copyTypeParamAlias[T ~[]byteAliasElem](dst T) int {
+	return copy(dst, "typeparam copy alias builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+}
+
+func appendNamedBytes(dst namedByteSlice) namedByteSlice {
+	return append(dst, "named append builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"...)
+}
+
+func copyNamedBytes(dst namedByteSlice) int {
+	return copy(dst, "named copy builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+}
+
+func checkByteSliceBuiltinStrings() {
+	if got := string(appendAliasBytes(nil)); got != "alias append builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" {
+		panic("alias append builtin literal changed")
+	}
+	buf := make([]byteAliasElem, 256)
+	if n := copyAliasBytes(buf); string(buf[:n]) != "alias copy builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" {
+		panic("alias copy builtin literal changed")
+	}
+	if got := string(appendTypeParamBytes([]byte(nil))); got != "typeparam append byte builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" {
+		panic("type parameter append byte builtin literal changed")
+	}
+	byteBuf := make([]byte, 256)
+	if n := copyTypeParamBytes(byteBuf); string(byteBuf[:n]) != "typeparam copy byte builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" {
+		panic("type parameter copy byte builtin literal changed")
+	}
+	if got := string(appendTypeParamAlias([]byteAliasElem(nil))); got != "typeparam append alias builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" {
+		panic("type parameter append alias builtin literal changed")
+	}
+	aliasBuf := make([]byteAliasElem, 256)
+	if n := copyTypeParamAlias(aliasBuf); string(aliasBuf[:n]) != "typeparam copy alias builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" {
+		panic("type parameter copy alias builtin literal changed")
+	}
+	if got := string(appendNamedBytes(nil)); got != "named append builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" {
+		panic("named append builtin literal changed")
+	}
+	namedBuf := make(namedByteSlice, 256)
+	if n := copyNamedBytes(namedBuf); string(namedBuf[:n]) != "named copy builtin secret marker 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" {
+		panic("named copy builtin literal changed")
 	}
 }
 
@@ -894,30 +1096,25 @@ func constantTest() {
 // We should figure out a way to test for the byte sequences.
 // For now, we manually tested these when they got added.
 func byteTest() {
+	printBytes := func(s []byte) {
+		for _, elm := range s {
+			print(elm, ",")
+		}
+		println()
+	}
+
 	a := []byte{12, 13, 12, 13, 12, 13, 12, 13, 12, 13}
-	for _, elm := range a {
-		print(elm, ",")
-	}
-	println()
+	printBytes(a)
 	var b = []byte{12, 13, 12, 13, 12, 13, 12, 13, 12, 13}
-	for _, elm := range b {
-		print(elm, ",")
-	}
-	println()
+	printBytes(b)
 
 	var c = [10]byte{12, 13, 12, 13, 12, 13, 12, 13, 12, 13}
-	for _, elm := range c {
-		print(elm, ",")
-	}
-	println()
+	printBytes(c[:])
 
 	d := func() [12]byte {
 		return [12]byte{12, 13, 12, 13, 12, 13, 12, 13, 12, 13}
 	}()
-	for _, elm := range d {
-		print(elm, ",")
-	}
-	println()
+	printBytes(d[:])
 
 	e := []byte{0x43, 11_1, 0b01101101, 'p', 'l', 'e', 'x', ' ', 'l', 'i', 't'}
 	println(string(e))
@@ -934,18 +1131,12 @@ func byteTest() {
 	println()
 
 	func(s [9]byte) {
-		for _, elm := range s {
-			print(elm, ",")
-		}
+		printBytes(s[:])
 	}([9]byte{99, 104, 117, 110, 103, 117, 115, 117, 115})
-	println()
 
 	func(s *[9]byte) {
-		for _, elm := range s {
-			print(elm, ",")
-		}
+		printBytes(s[:])
 	}(&[9]byte{99, 104, 117, 110, 103, 117, 115, 117, 115})
-	println()
 
 	// Parentheses used to leave the invalid &(decoder()) behind.
 	func(s *[]byte) {
@@ -1006,7 +1197,6 @@ func multipleTimeImportTest() {
 }
 
 func noop(...any) {}
-
 -- regular_and_unused_renamed.go --
 package main
 
@@ -1198,6 +1388,25 @@ func checkLiteralOwners() {
 	}
 }
 
+-- import_shadow.go --
+package main
+
+import (
+	byte "strings"
+	make "strconv"
+
+	"test/main/int"
+)
+
+func importShadowTest() {
+	println(int.Keep(make.Itoa(42) + byte.ToUpper("import alias shadow literal marker")))
+}
+
+-- int/p.go --
+package int
+
+func Keep(s string) string { return s }
+
 -- main.stderr --
 Lorem Ipsum true
 First Line
@@ -1235,6 +1444,7 @@ chungus!!
 parens!!
 obfuscated with shadowed builtins (vars)
 obfuscated with shadowed builtins (types)
+42IMPORT ALIAS SHADOW LITERAL MARKER
 const str from dot imported var
 str from dot imported func
 str from dot imported var

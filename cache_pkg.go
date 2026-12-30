@@ -21,6 +21,10 @@ import (
 // "maps binkeys" lets pkgCache.ReflectAPIs use its int-keyed inner map.
 //go:generate go tool msgp -file=$GOFILE -o=cache_pkg_gen.go -io=false -tests=false -unexported -d "maps binkeys"
 
+// The package cache key includes Garble's binary content ID, so readers and
+// writers agree on field order. Omit field names from each reflection fact.
+//msgp:tuple pkgCache reflectCallEdge reflectParamStore reflectResultParam reflectContainerStore reflectCallback
+
 // importerWithMap holds func fields and is never serialized.
 //msgp:ignore importerWithMap
 
@@ -63,6 +67,14 @@ type pkgCache struct {
 	// from one of its parameters, so a caller which reflects on the result
 	// reaches its own argument.
 	ReflectResultParams []reflectResultParam
+	// ReflectContainerStores record the containers this package's functions
+	// write their parameters into, when the container is another parameter or
+	// the receiver. A caller which reflects on such a container has to reach
+	// the argument its own call site passes to the value parameter.
+	ReflectContainerStores []reflectContainerStore
+	// ReflectCallbacks describes calls through parameters. Only the caller
+	// knows whether the supplied function reflects on the argument.
+	ReflectCallbacks []reflectCallback
 
 	// ReflectedObjects is the transitive set used to propagate reflection through
 	// stores and conversions. Only ReflectObjectNames is sent to the linker.
@@ -70,6 +82,12 @@ type pkgCache struct {
 	// ReflectObjectNames maps names recorded while analyzing this package to
 	// their original spellings, even if the objects are declared elsewhere.
 	ReflectObjectNames map[string]string
+
+	// MethodNameConstants holds exported identifier string constants evaluated in
+	// generic function bodies. A generic body is compiled only where it is
+	// instantiated, so the importing package's compiler method-name map has to
+	// include the constants of the declaring package in its import graph.
+	MethodNameConstants map[string]bool
 
 	// PureConstructors records body-proven value constructors by Func.FullName.
 	PureConstructors map[string]bool
@@ -102,8 +120,36 @@ type reflectResultParam struct {
 	Result int
 }
 
+// reflectContainerStore records that a function writes a value derived from
+// one of its parameters into a container reached from another parameter or
+// from its receiver. The caller which reflects on that container is another
+// process and only sees its own call arguments, so the positions have to
+// travel here. Param is -1 for a concrete value the function constructs
+// itself, whose archived name pairs Names carries instead.
+type reflectContainerStore struct {
+	Func      string
+	Param     int
+	Container int
+	Recv      bool
+	Channel   bool   // Only a reflected receive follows sends into the container.
+	Names     string // Name pairs of a value the function constructs itself.
+}
+
+// reflectCallback records a call to parameter Callback of Func, possibly
+// through a container Path. Argument Arg comes from the enclosing parameter
+// Param, or from a concrete value with the given archive Names if Param is -1.
+type reflectCallback struct {
+	Func     string
+	Callback int
+	Path     string
+	Arg      int
+	Param    int
+	Names    string
+}
+
 func (c *pkgCache) CopyFrom(c2 pkgCache) {
 	maps.Copy(c.PureConstructors, c2.PureConstructors)
+	maps.Copy(c.MethodNameConstants, c2.MethodNameConstants)
 	for name, params := range c2.ReflectAPIs {
 		mergeReflectParams(c.ReflectAPIs, name, params)
 	}
@@ -114,6 +160,8 @@ func (c *pkgCache) CopyFrom(c2 pkgCache) {
 	c.ReflectCallEdges = appendUnique(c.ReflectCallEdges, c2.ReflectCallEdges)
 	c.ReflectParamStores = appendUnique(c.ReflectParamStores, c2.ReflectParamStores)
 	c.ReflectResultParams = appendUnique(c.ReflectResultParams, c2.ReflectResultParams)
+	c.ReflectContainerStores = appendUnique(c.ReflectContainerStores, c2.ReflectContainerStores)
+	c.ReflectCallbacks = appendUnique(c.ReflectCallbacks, c2.ReflectCallbacks)
 }
 
 // appendUnique appends the entries of src which dst does not hold yet. The
@@ -286,18 +334,19 @@ func computePkgCache(fsCache *cache.Cache, lpkg *listedPackage, pkg *types.Packa
 			"reflect.TypeOf":  {0: true},
 			"reflect.ValueOf": {0: true},
 		},
-		ReflectTypeParams:  map[string]map[int]bool{},
-		ReflectedObjects:   map[string]bool{},
-		ReflectObjectNames: map[string]string{},
-		PureConstructors:   map[string]bool{},
+		ReflectTypeParams:   map[string]map[int]bool{},
+		ReflectedObjects:    map[string]bool{},
+		ReflectObjectNames:  map[string]string{},
+		PureConstructors:    map[string]bool{},
+		MethodNameConstants: collectGenericMethodNameConstants(files, info),
 	}
 	constructors := flagLiterals && !isRuntimePkgPath(lpkg.baseImportPath())
 	// Standard packages with no reflection dependency cannot contribute reflected
 	// names. Non-standard packages may still forward models to an interface whose
 	// implementation is found downstream, so retain their call edges.
-	if !lpkg.hasDep("reflect") && lpkg.Standard && !constructors {
-		return computed, nil
-	}
+	reflectAnalysis := lpkg.hasDep("reflect") || !lpkg.Standard || constructors
+	// Generic function bodies travel in export data to their instantiation site,
+	// so every package carries the method-name constants its importers need.
 	for _, imp := range lpkg.Imports {
 		if imp == "C" {
 			// `go list -json` shows "C" in Imports but not Deps.
@@ -320,6 +369,12 @@ func computePkgCache(fsCache *cache.Cache, lpkg *listedPackage, pkg *types.Packa
 		// as msgp replaces maps rather than merging into them.
 		computed.CopyFrom(loaded)
 	}
+	if !reflectAnalysis {
+		if err := putPkgCache(fsCache, lpkg, computed); err != nil {
+			return pkgCache{}, err
+		}
+		return computed, nil
+	}
 
 	if constructors {
 		maps.Copy(computed.PureConstructors, literals.ConstructorSummaries(files, info, computed.PureConstructors))
@@ -328,25 +383,8 @@ func computePkgCache(fsCache *cache.Cache, lpkg *listedPackage, pkg *types.Packa
 		matchReflectedInterfaceMethods(pkg, &computed)
 	}
 	// Reflection discovered by a downstream implementation must flow back across
-	// interface calls in already compiled dependencies. Resolve those saved
-	// forwarding edges after merging the dependency caches.
-	for changed := true; changed; {
-		changed = false
-		for _, edge := range computed.ReflectCallEdges {
-			if !computed.ReflectAPIs[edge.Callee][edge.CalleeParam] {
-				continue
-			}
-			params := computed.ReflectAPIs[edge.Caller]
-			if params == nil {
-				params = make(map[int]bool)
-				computed.ReflectAPIs[edge.Caller] = params
-			}
-			if !params[edge.CallerParam] {
-				params[edge.CallerParam] = true
-				changed = true
-			}
-		}
-	}
+	// interface calls in already compiled dependencies.
+	solveReflectCallEdges(computed.ReflectAPIs, computed.ReflectCallEdges)
 
 	// Fill the reflect info from SSA, which builds on top of the syntax tree and type info.
 	inspector := reflectInspector{
@@ -371,14 +409,19 @@ func computePkgCache(fsCache *cache.Cache, lpkg *listedPackage, pkg *types.Packa
 	inspector.recordReflection(ssaPkg)
 	computed = inspector.result // the edge slice header can grow during analysis
 
-	data, err := computed.MarshalMsg(nil)
-	if err != nil {
-		return pkgCache{}, err
-	}
-	if err := fsCache.PutBytes(lpkg.GarbleActionID, data); err != nil {
+	if err := putPkgCache(fsCache, lpkg, computed); err != nil {
 		return pkgCache{}, err
 	}
 	return computed, nil
+}
+
+// putPkgCache writes a package's cache entry for later compilations.
+func putPkgCache(fsCache *cache.Cache, lpkg *listedPackage, computed pkgCache) error {
+	data, err := computed.MarshalMsg(nil)
+	if err != nil {
+		return err
+	}
+	return fsCache.PutBytes(lpkg.GarbleActionID, data)
 }
 
 // loadListedPkgCache loads the cache entry of a package which the current
@@ -391,14 +434,9 @@ func loadListedPkgCache(fsCache *cache.Cache, lpkg *listedPackage) (pkgCache, er
 		}
 		var loaded pkgCache
 		if _, err := loaded.UnmarshalMsg(data); err != nil {
-			return pkgCache{}, err
+			return pkgCache{}, fmt.Errorf("msgp decode: %w", err)
 		}
 		return loaded, nil
-	}
-	// Non-standard packages can forward reflected values without importing reflect.
-	// Standard packages may still contribute literal constructor summaries.
-	if !lpkg.hasDep("reflect") && lpkg.Standard && (!flagLiterals || isRuntimePkgPath(lpkg.baseImportPath())) {
-		return pkgCache{}, nil
 	}
 	// Missing or corrupted entry in the cache.
 	// Could happen if GARBLE_CACHE was emptied but GOCACHE was not.
@@ -408,7 +446,7 @@ func loadListedPkgCache(fsCache *cache.Cache, lpkg *listedPackage) (pkgCache, er
 		return pkgCache{}, err
 	}
 	origImporter := importerForPkg(lpkg)
-	pkg, info, err := typecheck(lpkg.ImportPath, files, origImporter, true)
+	pkg, info, err := typecheck(lpkg, files, origImporter, true, "")
 	if err != nil {
 		return pkgCache{}, err
 	}
