@@ -121,19 +121,6 @@ func TestScript(t *testing.T) {
 			// as we would fail to update any go.sum file in the testscripts.
 			env.Setenv("GONOSUMDB", "*")
 
-			// "go build" starts many short-lived Go processes,
-			// such as asm, buildid, compile, and link.
-			// They don't allocate huge amounts of memory,
-			// and they'll exit within seconds,
-			// so using the GC is basically a waste of CPU.
-			// Turn it off entirely, releasing memory on exit.
-			//
-			// We don't want this setting always on,
-			// as it could result in memory problems for users.
-			// But it helps for our test suite,
-			// as the packages are relatively small.
-			env.Setenv("GOGC", "off")
-
 			env.Setenv("gofullversion", runtime.Version())
 			env.Setenv("EXEC_PATH", execPath)
 

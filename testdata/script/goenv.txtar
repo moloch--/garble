@@ -25,10 +25,10 @@ sleep $CP_EXEC_SLEEP
 exec $NAME/garble$exe '-debugdir=debug dir' build
 exists 'debug dir/source/test/main/main.go'
 
-# TODO: scripts should keep normal GC for large obfuscated builds.
+# Script subprocesses must keep normal GC for large obfuscated builds.
 # Reuse the binary above to inspect the subprocess's initial GC setting.
 exec ./main$exe
-stderr '^initial GOGC: -1$'
+stderr '^initial GOGC: 100$'
 
 # Ensure that we cleaned up the temporary files.
 ! grepfiles ${TMPDIR} 'garble|importcfg|cache\.gob|\.go'
