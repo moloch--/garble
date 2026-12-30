@@ -49,7 +49,7 @@ func TestReflectTableKey(t *testing.T) {
 	flagReflectTable = reflectTableEncoded
 	var encoded strings.Builder
 	appendFlags(&encoded, true)
-	if plain.String() == encoded.String() || !strings.Contains(plain.String(), "-reflect-table=plain") || !strings.Contains(encoded.String(), "-reflect-table=encoded") {
+	if plain.String() == encoded.String() || strings.Contains(plain.String(), "-reflect-table=") || !strings.Contains(encoded.String(), "-reflect-table=encoded") {
 		t.Fatalf("mode missing from build identity: plain=%q encoded=%q", plain.String(), encoded.String())
 	}
 }
