@@ -208,7 +208,9 @@ func BenchmarkAbiOriginalNames(b *testing.B) {
 		garbled := hashWithCustomSalt(salt, name)
 		pairs = append(pairs, garbled, name)
 	}
-	_originalNamesInit(strings.Join(pairs, "\n") + "\n")
+	key := []byte("0123456789abcdef0123456789abcdef")
+	data := encodeReflectTable(strings.Join(pairs, "\n")+"\n", key)
+	_originalNamesInit(data, string(key))
 	// Pick twenty obfuscated names at random to use as inputs below.
 	// Use a deterministic random source so it's stable between benchmark runs.
 	rnd := rand.New(rand.NewPCG(1, 2))

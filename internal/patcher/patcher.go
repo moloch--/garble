@@ -36,9 +36,10 @@ const (
 	LiteralInitsEnv = "GARBLE_LITERAL_INITS_FILE"
 	MethodMapEnv    = "GARBLE_METHOD_MAP"
 
-	MagicValueEnv  = "GARBLE_LINK_MAGIC"
-	TinyEnv        = "GARBLE_LINK_TINY"
-	EntryOffKeyEnv = "GARBLE_LINK_ENTRYOFF_KEY"
+	MagicValueEnv      = "GARBLE_LINK_MAGIC"
+	TinyEnv            = "GARBLE_LINK_TINY"
+	EntryOffKeyEnv     = "GARBLE_LINK_ENTRYOFF_KEY"
+	ReflectTableKeyEnv = "GARBLE_LINK_REFLECT_TABLE_KEY"
 	// GoSrcEnv can be set to override Go source files while building patched tools.
 	GoSrcEnv = "GARBLE_GO_SRC"
 

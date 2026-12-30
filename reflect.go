@@ -62,7 +62,10 @@ func abiNamePatch(path string) (string, error) {
 //go:linkname _originalNameData go:garbleReflectNames
 var _originalNameData string
 
-func init() { _originalNamesInit(_originalNameData) }
+//go:linkname _originalNameKey go:garbleReflectNamesKey
+var _originalNameKey string
+
+func init() { _originalNamesInit(_originalNameData, _originalNameKey) }
 `, nil
 }
 

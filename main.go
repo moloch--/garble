@@ -114,7 +114,7 @@ var booleanFlags = map[string]bool{
 }
 
 var flagSet = flag.NewFlagSet("garble", flag.ExitOnError)
-var rxGarbleFlag = regexp.MustCompile(`-(?:literals|literals-shared|literals-shared-short|tiny|debug|debugdir|seed|wordlist)(?:$|=)`)
+var rxGarbleFlag = regexp.MustCompile(`-(?:literals|literals-shared|literals-shared-short|tiny|debug|debugdir|seed|wordlist|reflect-table)(?:$|=)`)
 
 var (
 	flagLiterals            bool
@@ -125,6 +125,7 @@ var (
 	flagDebugDir            string
 	flagSeed                seedFlag
 	flagWordList            string
+	flagReflectTable        = reflectTablePlain
 	// TODO(pagran): in the future, when control flow obfuscation will be stable migrate to flag
 	flagControlFlow = os.Getenv("GARBLE_EXPERIMENTAL_CONTROLFLOW") == "1"
 
@@ -144,6 +145,7 @@ func init() {
 	flagSet.BoolVar(&flagDebug, "debug", false, "Print debug logs to stderr")
 	flagSet.StringVar(&flagDebugDir, "debugdir", "", "Write source and obfuscated trees to a directory, e.g. -debugdir=out")
 	flagSet.Var(&flagSeed, "seed", "Provide a base64-encoded seed, e.g. -seed=o9WDTZ4CN4w\nFor a random seed, provide -seed=random")
+	flagSet.Var(&flagReflectTable, "reflect-table", "Encode the reflection restoration table: plain or encoded")
 }
 
 func main() {
@@ -415,6 +417,11 @@ func mainErr(args []string) error {
 			os.Setenv(patcher.MagicValueEnv, strconv.FormatUint(uint64(magicValue()), 10))
 			os.Setenv(patcher.EntryOffKeyEnv, strconv.FormatUint(uint64(entryOffKey()), 10))
 			os.Setenv(patcher.TinyEnv, strconv.FormatBool(flagTiny))
+			if flagReflectTable == reflectTableEncoded {
+				os.Setenv(patcher.ReflectTableKeyEnv, reflectTableKeyHex())
+			} else {
+				os.Unsetenv(patcher.ReflectTableKeyEnv)
+			}
 			log.Printf("replaced linker with: %s", executablePath)
 		}
 

@@ -130,6 +130,18 @@ declaration, for example.
 Note that this process can be reversed given enough effort;
 see [#984](https://github.com/burrowers/garble/issues/984).
 
+### Reflection table encoding
+
+The linker records obfuscated and original names in a table used to restore names
+for reflection. Use `-reflect-table=encoded` to encode this table in the binary;
+the default `-reflect-table=plain` preserves the original plaintext format.
+The table is decoded during runtime initialization, before any reflected names
+are restored.
+
+The encoding key is derived from the build seed and embedded beside the table.
+This is obfuscation, not encryption: anyone with the executable can recover the
+key and decode the names.
+
 ### Embedded file obfuscation
 
 The `-literals` flag also obfuscates files included with `//go:embed`.

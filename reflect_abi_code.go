@@ -20,8 +20,20 @@ package main
 
 var _originalNamesReplacer *_genericReplacer
 
+func _decodeOriginalNames(data, key string) string {
+	if key == "" {
+		return data
+	}
+	decoded := make([]byte, len(data))
+	for i := range len(data) {
+		decoded[i] = data[i] ^ key[i%len(key)] ^ byte(i) ^ byte(i>>8)
+	}
+	return string(decoded)
+}
+
 // The linker emits the obfuscated and original names on alternating lines.
-func _originalNamesInit(data string) {
+func _originalNamesInit(data, key string) {
+	data = _decodeOriginalNames(data, key)
 	var pairs []string
 	start := 0
 	for i := range len(data) {

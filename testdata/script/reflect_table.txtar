@@ -1,0 +1,199 @@
+env GARBLE_CACHE=${WORK}/garble-cache
+env CGO_ENABLED=0
+env SEED1=OQg9kACEECQ
+env SEED2=NruiDmVz6/s
+
+! exec garble -reflect-table=invalid build .
+stderr 'invalid value "invalid" for flag -reflect-table: must be "plain" or "encoded"'
+
+# Explicit plain mode preserves the default and its plaintext table behavior.
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=plain build -o plain$exe .
+exec ./plain$exe
+cmp stdout main.stdout
+binsubstr plain$exe 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+exec garble -tiny -literals -seed=${SEED1} build -o plain-default$exe .
+bincmp plain$exe plain-default$exe
+
+# Encoding removes original names without changing reflection behavior.
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o encoded$exe .
+exec ./encoded$exe
+cmp stdout main.stdout
+! binsubstr encoded$exe 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+cp encoded$exe encoded-seed1$exe
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o encoded$exe .
+bincmp encoded$exe encoded-seed1$exe
+
+# Explicit warm-cache mode toggles must restore the matching linker payload.
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=plain build -o plain-toggle$exe .
+bincmp plain$exe plain-toggle$exe
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o encoded-toggle$exe .
+bincmp encoded-seed1$exe encoded-toggle$exe
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=plain build -o plain-toggle$exe .
+bincmp plain$exe plain-toggle$exe
+
+exec garble -tiny -literals -seed=${SEED2} -reflect-table=encoded build -o encoded-seed2$exe .
+exec ./encoded-seed2$exe
+cmp stdout main.stdout
+! binsubstr encoded-seed2$exe 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+! bincmp encoded-seed1$exe encoded-seed2$exe
+
+# An unseeded build derives its key from the runtime action identity.
+exec garble -tiny -literals -reflect-table=encoded build -o unseeded$exe .
+exec ./unseeded$exe
+cmp stdout main.stdout
+! binsubstr unseeded$exe 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+
+# A program with no reflected user names also initializes correctly.
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o empty-bin$exe ./empty
+exec ./empty-bin$exe
+stdout '^empty-table-ok$'
+
+# Cross-build every desktop target with both 64-bit architectures and Windows 386.
+env GOOS=darwin GOARCH=amd64
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o cross-darwin-amd64 .
+! binsubstr cross-darwin-amd64 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+[darwin] [amd64] exec ./cross-darwin-amd64
+[darwin] [amd64] cmp stdout main.stdout
+
+env GOOS=darwin GOARCH=arm64
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o cross-darwin-arm64 .
+! binsubstr cross-darwin-arm64 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+[darwin] [arm64] exec ./cross-darwin-arm64
+[darwin] [arm64] cmp stdout main.stdout
+
+env GOOS=linux GOARCH=amd64
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o cross-linux-amd64 .
+! binsubstr cross-linux-amd64 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+[linux] [amd64] exec ./cross-linux-amd64
+[linux] [amd64] cmp stdout main.stdout
+
+env GOOS=linux GOARCH=arm64
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o cross-linux-arm64 .
+! binsubstr cross-linux-arm64 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+[linux] [arm64] exec ./cross-linux-arm64
+[linux] [arm64] cmp stdout main.stdout
+
+env GOOS=windows GOARCH=amd64
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o cross-windows-amd64.exe .
+! binsubstr cross-windows-amd64.exe 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+[windows] [amd64] exec ./cross-windows-amd64.exe
+[windows] [amd64] cmp stdout main.stdout
+
+env GOOS=windows GOARCH=arm64
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o cross-windows-arm64.exe .
+! binsubstr cross-windows-arm64.exe 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+[windows] [arm64] exec ./cross-windows-arm64.exe
+[windows] [arm64] cmp stdout main.stdout
+
+env GOOS=windows GOARCH=386
+exec garble -tiny -literals -seed=${SEED1} -reflect-table=encoded build -o cross-windows-386.exe .
+! binsubstr cross-windows-386.exe 'Av1DistinctiveRecord' 'Av1DistinctiveField' 'Av1DistinctiveMethod' 'Av1DistinctiveInterface' 'Av1日本語Record' 'Av1フィールド' 'Av1メソッド'
+[windows] [386] exec ./cross-windows-386.exe
+[windows] [386] cmp stdout main.stdout
+
+-- go.mod --
+module test/reflecttable
+
+go 1.27
+-- main.go --
+package main
+
+import (
+	"fmt"
+	"reflect"
+)
+
+type Av1DistinctiveRecord struct {
+	Av1DistinctiveField string
+}
+
+func (Av1DistinctiveRecord) Av1DistinctiveMethod() string {
+	return "av1-method-result"
+}
+
+type Av1DistinctiveInterface interface {
+	Av1DistinctiveMethod() string
+}
+
+type Av1日本語Record struct {
+	Av1フィールド string
+}
+
+func (Av1日本語Record) Av1メソッド() string {
+	return "av1-unicode-method-result"
+}
+
+func main() {
+	value := Av1DistinctiveRecord{Av1DistinctiveField: "av1-field-result"}
+	typ := reflect.TypeOf(value)
+	if got, want := typ.String(), "main.Av1DistinctiveRecord"; got != want {
+		panic(fmt.Sprintf("Type.String = %q, want %q", got, want))
+	}
+	interfaceType := reflect.TypeFor[Av1DistinctiveInterface]()
+	if got, want := interfaceType.String(), "main.Av1DistinctiveInterface"; got != want {
+		panic(fmt.Sprintf("interface Type.String = %q, want %q", got, want))
+	}
+	if !typ.Implements(interfaceType) {
+		panic("record no longer implements its restored interface")
+	}
+	if method, ok := interfaceType.MethodByName("Av1DistinctiveMethod"); !ok || method.Name != "Av1DistinctiveMethod" {
+		panic("interface MethodByName did not restore the original method")
+	}
+	field, ok := typ.FieldByName("Av1DistinctiveField")
+	if !ok || field.Name != "Av1DistinctiveField" {
+		panic("FieldByName did not restore the original field")
+	}
+	method, ok := typ.MethodByName("Av1DistinctiveMethod")
+	if !ok || method.Name != "Av1DistinctiveMethod" {
+		panic("MethodByName did not restore the original method")
+	}
+	var iface Av1DistinctiveInterface = value
+	if got := iface.Av1DistinctiveMethod(); got != "av1-method-result" {
+		panic("interface dispatch failed")
+	}
+	results := reflect.ValueOf(value).MethodByName("Av1DistinctiveMethod").Call(nil)
+	if len(results) != 1 || results[0].String() != "av1-method-result" {
+		panic("reflected method dispatch failed")
+	}
+	fieldValue := reflect.ValueOf(value).FieldByName("Av1DistinctiveField").String()
+
+	sliceType := reflect.SliceOf(typ)
+	if got, want := sliceType.String(), "[]main.Av1DistinctiveRecord"; got != want {
+		panic(fmt.Sprintf("SliceOf Type.String = %q, want %q", got, want))
+	}
+	slice := reflect.MakeSlice(sliceType, 1, 1)
+	slice.Index(0).Set(reflect.ValueOf(value))
+	if slice.Index(0).Type() != typ || slice.Index(0).FieldByName("Av1DistinctiveField").String() != fieldValue {
+		panic("MakeSlice did not preserve the reflected record type")
+	}
+
+	unicodeValue := Av1日本語Record{Av1フィールド: "av1-unicode-field-result"}
+	unicodeType := reflect.TypeOf(unicodeValue)
+	if got, want := unicodeType.String(), "main.Av1日本語Record"; got != want {
+		panic(fmt.Sprintf("Unicode Type.String = %q, want %q", got, want))
+	}
+	unicodeField, ok := unicodeType.FieldByName("Av1フィールド")
+	if !ok || unicodeField.Name != "Av1フィールド" {
+		panic("FieldByName did not restore the Unicode field")
+	}
+	unicodeMethod, ok := unicodeType.MethodByName("Av1メソッド")
+	if !ok || unicodeMethod.Name != "Av1メソッド" {
+		panic("MethodByName did not restore the Unicode method")
+	}
+	unicodeResults := reflect.ValueOf(unicodeValue).MethodByName("Av1メソッド").Call(nil)
+	if len(unicodeResults) != 1 || unicodeResults[0].String() != "av1-unicode-method-result" {
+		panic("reflected Unicode method dispatch failed")
+	}
+
+	fmt.Printf("%s|%s|%s|%s|%s\n", typ.String(), interfaceType.String(), field.Name, method.Name, fieldValue)
+	fmt.Printf("%s|%s|%s\n", unicodeType.String(), unicodeField.Name, unicodeMethod.Name)
+}
+-- main.stdout --
+main.Av1DistinctiveRecord|main.Av1DistinctiveInterface|Av1DistinctiveField|Av1DistinctiveMethod|av1-field-result
+main.Av1日本語Record|Av1フィールド|Av1メソッド
+-- empty/main.go --
+package main
+
+import "fmt"
+
+func main() { fmt.Println("empty-table-ok") }
